@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>EchoExpress.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <!-- 链接 EchoExpress 纯逻辑、公开 API 与内置可选桥接源文件（零 Unity / LabAPI 依赖） -->
+  <ItemGroup>
+    <Compile Include="..\..\EchoExpress\VoiceConfig.cs" Link="Source\VoiceConfig.cs" />
+    <Compile Include="..\..\EchoExpress\VoiceLog.cs" Link="Source\VoiceLog.cs" />
+    <Compile Include="..\..\EchoExpress\RecordingFiles.cs" Link="Source\RecordingFiles.cs" />
+    <Compile Include="..\..\EchoExpress\RecordingUsagePolicy.cs" Link="Source\RecordingUsagePolicy.cs" />
+    <Compile Include="..\..\EchoExpress\SpeakerTimelineBuilder.cs" Link="Source\SpeakerTimelineBuilder.cs" />
+    <Compile Include="..\..\EchoExpress\RecordingMixer.cs" Link="Source\RecordingMixer.cs" />
+    <Compile Include="..\..\EchoExpress\RecordingCatalog.cs" Link="Source\RecordingCatalog.cs" />
+    <Compile Include="..\..\EchoExpress\Api\EchoExpressModels.cs" Link="Source\Api\EchoExpressModels.cs" />
+    <Compile Include="..\..\EchoExpress\Api\EchoExpressApi.cs" Link="Source\Api\EchoExpressApi.cs" />
+    <Compile Include="..\..\EchoExpress\Bridge\BridgeModels.cs" Link="Source\Bridge\BridgeModels.cs" />
+    <Compile Include="..\..\EchoExpress\Bridge\IBridgeLogger.cs" Link="Source\Bridge\IBridgeLogger.cs" />
+    <Compile Include="..\..\EchoExpress\Bridge\SlDataApiBridgeAdapter.cs" Link="Source\Bridge\SlDataApiBridgeAdapter.cs" />
+    <Compile Include="..\..\EchoExpress\Bridge\EchoExpressSlDataApiBridge.cs" Link="Source\Bridge\EchoExpressSlDataApiBridge.cs" />
+    <Compile Include="..\..\EchoExpress\Services\VoiceLocalization.cs" Link="Source\Services\VoiceLocalization.cs" />
+    <Compile Include="..\..\EchoExpress\Services\VoiceLogSanitizer.cs" Link="Source\Services\VoiceLogSanitizer.cs" />
+    <Compile Include="..\..\EchoExpress\Services\VoiceErrorSanitizer.cs" Link="Source\Services\VoiceErrorSanitizer.cs" />
+    <Compile Include="..\..\EchoExpress\Services\RecordingLimits.cs" Link="Source\Services\RecordingLimits.cs" />
+    <Compile Include="..\..\EchoExpress\Services\RecordingFileGuard.cs" Link="Source\Services\RecordingFileGuard.cs" />
+    <Compile Include="..\..\EchoExpress\Services\RecordingUsageService.cs" Link="Source\Services\RecordingUsageService.cs" />
+    <Compile Include="..\..\EchoExpress\Services\VoiceAuthPolicy.cs" Link="Source\Services\VoiceAuthPolicy.cs" />
+    <Compile Include="..\..\EchoExpress\Services\VoiceCompat.cs" Link="Source\Services\VoiceCompat.cs" />
+    <Compile Include="..\..\EchoExpress\Services\VoiceReflectionLookup.cs" Link="Source\Services\VoiceReflectionLookup.cs" />
+    <Compile Include="..\..\EchoExpress\Services\LandlineCallProbe.cs" Link="Source\Services\LandlineCallProbe.cs" />
+  </ItemGroup>
+
+</Project>

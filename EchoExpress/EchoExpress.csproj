@@ -1,0 +1,89 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>Library</OutputType>
+    <RootNamespace>EchoExpress</RootNamespace>
+    <AssemblyName>EchoExpress</AssemblyName>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Description>Standalone LabAPI voice streaming, multi-track recording, speaker timeline, and server-side deterministic mixing plugin with optional SLDataAPI bridge.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/DNTOF/EchoExpress</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/DNTOF/EchoExpress</PackageProjectUrl>
+
+    <SCPSL_DIR Condition="'$(SCPSL_DIR)' == ''">D:\SteamLibrary\steamapps\common\SCP Secret Laboratory Dedicated Server\SCPSL_Data\Managed</SCPSL_DIR>
+    <LABAPI_DIR Condition="'$(LABAPI_DIR)' == ''">$(USERPROFILE)\AppData\Roaming\SCP Secret Laboratory\LabAPI</LABAPI_DIR>
+
+    <HasScpSl15Assemblies Condition="Exists('$(SCPSL_DIR)/Northwood.SCPSL.dll')">true</HasScpSl15Assemblies>
+    <DefineConstants Condition="'$(HasScpSl15Assemblies)' == 'true'">$(DefineConstants);SCPSL15</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+  </ItemGroup>
+
+  <!-- 游戏与 LabAPI 程序集仅编译期外部引用，严禁拷贝到输出目录或仓库 -->
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp" Condition="Exists('$(SCPSL_DIR)/Assembly-CSharp.dll')">
+      <HintPath>$(SCPSL_DIR)/Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Assembly-CSharp-firstpass" Condition="Exists('$(SCPSL_DIR)/Assembly-CSharp-firstpass.dll')">
+      <HintPath>$(SCPSL_DIR)/Assembly-CSharp-firstpass.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Northwood.SCPSL" Condition="Exists('$(SCPSL_DIR)/Northwood.SCPSL.dll')">
+      <HintPath>$(SCPSL_DIR)/Northwood.SCPSL.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Northwood.Versioning" Condition="Exists('$(SCPSL_DIR)/Northwood.Versioning.dll')">
+      <HintPath>$(SCPSL_DIR)/Northwood.Versioning.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="DigitalDust" Condition="Exists('$(SCPSL_DIR)/DigitalDust.dll')">
+      <HintPath>$(SCPSL_DIR)/DigitalDust.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Northwood.Centrals" Condition="Exists('$(SCPSL_DIR)/Northwood.Centrals.dll')">
+      <HintPath>$(SCPSL_DIR)/Northwood.Centrals.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Northwood.UnityTools" Condition="Exists('$(SCPSL_DIR)/Northwood.UnityTools.dll')">
+      <HintPath>$(SCPSL_DIR)/Northwood.UnityTools.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Mirror">
+      <HintPath>$(SCPSL_DIR)/Mirror.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(SCPSL_DIR)/UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(SCPSL_DIR)/UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AudioModule" Condition="Exists('$(SCPSL_DIR)/UnityEngine.AudioModule.dll')">
+      <HintPath>$(SCPSL_DIR)/UnityEngine.AudioModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="LabApi">
+      <HintPath>$(SCPSL_DIR)/LabApi.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="NorthwoodLib">
+      <HintPath>$(SCPSL_DIR)/NorthwoodLib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="YamlDotNet" Condition="Exists('$(SCPSL_DIR)/YamlDotNet.dll')">
+      <HintPath>$(SCPSL_DIR)/YamlDotNet.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

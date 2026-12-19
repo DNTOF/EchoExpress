@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <Authors>DNT_OF</Authors>
+    <Copyright>Copyright (C) 2026 DNT_OF</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <NoWarn>$(NoWarn);CS0618;CS1591;CS8002</NoWarn>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <!-- Linux / macOS 下编译 net48 需要引入 .NET Framework 4.8 参考程序集 -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net48' And '$(OS)' != 'Windows_NT'">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
