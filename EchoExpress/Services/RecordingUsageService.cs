@@ -21,6 +21,7 @@ public sealed class RecordingUsageService
     private Action<RecordingUsageStatus, RecordingUsageTransition>? _onTransition;
     private volatile RecordingUsageStatus? _latest;
     private volatile bool _running;
+    private int _generation;
     private int _workerActive;
     private int _rescanPending;
 
@@ -41,6 +42,7 @@ public sealed class RecordingUsageService
             _dirProvider = dirProvider;
             _thresholdProvider = thresholdProvider;
             _onTransition = onTransition;
+            _generation++;
             _running = true;
             _latest = null;
             _tracker.Reset();
@@ -55,6 +57,7 @@ public sealed class RecordingUsageService
     {
         lock (_stateLock)
         {
+            _generation++;
             _running = false;
             _latest = null;
             _tracker.Reset();
@@ -117,6 +120,7 @@ public sealed class RecordingUsageService
         Func<string>? dirProvider;
         Func<long>? thresholdProvider;
         Action<RecordingUsageStatus, RecordingUsageTransition>? onTransition;
+        int scanGeneration;
 
         lock (_stateLock)
         {
@@ -125,6 +129,7 @@ public sealed class RecordingUsageService
             dirProvider = _dirProvider;
             thresholdProvider = _thresholdProvider;
             onTransition = _onTransition;
+            scanGeneration = _generation;
         }
 
         string dir = dirProvider?.Invoke() ?? "";
@@ -135,12 +140,14 @@ public sealed class RecordingUsageService
 
         lock (_scanLock)
         {
-            if (!_running)
-                return null;
-
             RecordingUsageMeasurement measurement = RecordingUsagePolicy.ScanDirectory(dir);
-            transition = _tracker.Update(measurement, threshold, out status);
-            _latest = status;
+            lock (_stateLock)
+            {
+                if (!_running || _generation != scanGeneration)
+                    return null;
+                transition = _tracker.Update(measurement, threshold, out status);
+                _latest = status;
+            }
         }
 
         if (transition == RecordingUsageTransition.Exceeded)

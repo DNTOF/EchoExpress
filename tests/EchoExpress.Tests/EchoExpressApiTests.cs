@@ -4,6 +4,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using EchoExpress.Api;
 using EchoExpress.Bridge;
 using EchoExpress.Services;
@@ -215,5 +217,122 @@ public sealed class EchoExpressApiTests : IDisposable
         RecordingUsageStatus? usage = host.GetUsageSnapshot(forceRescan: true);
         Assert.NotNull(usage);
         Assert.True(usage!.TotalBytes >= 2048);
+    }
+
+    [Fact]
+    public void RaiseEvents_IgnoreNullOrBlankArgumentsWithoutThrowing()
+    {
+        var provider = new FakeRuntimeProvider(_tempDir);
+        var host = new EchoExpressApiHost(provider);
+        EchoExpressApi.Attach(host);
+
+        int instancePacketCount = 0;
+        int staticPacketCount = 0;
+        int instanceSpeakerCount = 0;
+        int staticSpeakerCount = 0;
+        int instanceStartCount = 0;
+        int staticStartCount = 0;
+        int instanceFinCount = 0;
+        int staticFinCount = 0;
+
+        host.VoicePacketCaptured += _ => instancePacketCount++;
+        host.SpeakerActivityChanged += _ => instanceSpeakerCount++;
+        host.RecordingRoundStarted += _ => instanceStartCount++;
+        host.RecordingRoundFinalized += _ => instanceFinCount++;
+
+        Action<VoicePacketCapturedEventArgs> onStaticPkt = _ => staticPacketCount++;
+        Action<SpeakerActivityChangedEventArgs> onStaticSpeaker = _ => staticSpeakerCount++;
+        Action<RecordingRoundStartedEventArgs> onStaticStart = _ => staticStartCount++;
+        Action<RecordingRoundFinalizedEventArgs> onStaticFin = _ => staticFinCount++;
+
+        EchoExpressApi.VoicePacketCaptured += onStaticPkt;
+        EchoExpressApi.SpeakerActivityChanged += onStaticSpeaker;
+        EchoExpressApi.RecordingRoundStarted += onStaticStart;
+        EchoExpressApi.RecordingRoundFinalized += onStaticFin;
+        try
+        {
+            EchoExpressApi.RaiseVoicePacket(null!);
+            EchoExpressApi.RaiseSpeakerActivityChanged(null!, true);
+            EchoExpressApi.RaiseRecordingRoundStarted("", _tempDir);
+            EchoExpressApi.RaiseRecordingRoundStarted("   ", _tempDir);
+            EchoExpressApi.RaiseRecordingRoundFinalized("", null);
+            EchoExpressApi.RaiseRecordingRoundFinalized("   ", "/tmp/a.zip");
+
+            Assert.Equal(0, instancePacketCount);
+            Assert.Equal(0, staticPacketCount);
+            Assert.Equal(0, instanceSpeakerCount);
+            Assert.Equal(0, staticSpeakerCount);
+            Assert.Equal(0, instanceStartCount);
+            Assert.Equal(0, staticStartCount);
+            Assert.Equal(0, instanceFinCount);
+            Assert.Equal(0, staticFinCount);
+        }
+        finally
+        {
+            EchoExpressApi.VoicePacketCaptured -= onStaticPkt;
+            EchoExpressApi.SpeakerActivityChanged -= onStaticSpeaker;
+            EchoExpressApi.RecordingRoundStarted -= onStaticStart;
+            EchoExpressApi.RecordingRoundFinalized -= onStaticFin;
+            EchoExpressApi.Detach(host);
+        }
+    }
+
+    [Fact]
+    public void SetRecordingEnabled_ConcurrentToggles_DispatchStateChangeOnce()
+    {
+        var provider = new FakeRuntimeProvider(_tempDir) { IsRecordingEnabled = true };
+        var host = new EchoExpressApiHost(provider);
+        EchoExpressApi.Attach(host);
+
+        int instanceChanges = 0;
+        int staticChanges = 0;
+        host.RecordingStateChanged += _ => Interlocked.Increment(ref instanceChanges);
+        Action<RecordingStateChangedEventArgs> onStatic = _ => Interlocked.Increment(ref staticChanges);
+        EchoExpressApi.RecordingStateChanged += onStatic;
+
+        const int threadCount = 8;
+        using var barrier = new Barrier(threadCount);
+        try
+        {
+            Thread[] threads = new Thread[threadCount];
+            for (int i = 0; i < threadCount; i++)
+            {
+                threads[i] = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    host.SetRecordingEnabled(false);
+                })
+                { IsBackground = true };
+                threads[i].Start();
+            }
+            for (int i = 0; i < threadCount; i++)
+                Assert.True(threads[i].Join(TimeSpan.FromSeconds(5)));
+
+            Assert.False(host.IsRecordingEnabled);
+            Assert.Equal(1, Volatile.Read(ref instanceChanges));
+            Assert.Equal(1, Volatile.Read(ref staticChanges));
+        }
+        finally
+        {
+            EchoExpressApi.RecordingStateChanged -= onStatic;
+            EchoExpressApi.Detach(host);
+        }
+    }
+
+    [Fact]
+    public void StaticFacade_DetachWithOldHostDoesNotClearNewHost()
+    {
+        var host1 = new EchoExpressApiHost(new FakeRuntimeProvider(_tempDir));
+        var host2 = new EchoExpressApiHost(new FakeRuntimeProvider(_tempDir));
+
+        EchoExpressApi.Attach(host1);
+        EchoExpressApi.Attach(host2);
+        EchoExpressApi.Detach(host1);
+
+        Assert.True(EchoExpressApi.IsAvailable);
+        Assert.Same(host2, EchoExpressApi.Current);
+
+        EchoExpressApi.Detach(host2);
+        Assert.False(EchoExpressApi.IsAvailable);
     }
 }

@@ -37,6 +37,7 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
             BindingFlags.Static | BindingFlags.NonPublic)!;
 
     private readonly object _gate = new object();
+    private readonly object _lifecycleLock = new object();
     private readonly IBridgeLogger _logger;
     private readonly bool _useExplicitRegistryType;
     private readonly Type? _explicitRegistryType;
@@ -45,6 +46,7 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
     private string? _registeredId;
     private BridgeMode _mode = BridgeMode.Standalone;
     private string? _lastError;
+    private bool _disposed;
 
     /// <summary>自动探测当前 AppDomain 中是否加载了 SLDataAPI。</summary>
     public SlDataApiBridgeAdapter(IBridgeLogger? logger = null)
@@ -148,135 +150,145 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
         if (registration == null)
             throw new ArgumentNullException(nameof(registration));
 
-        if (string.IsNullOrWhiteSpace(registration.Id) || string.IsNullOrWhiteSpace(registration.Name))
+        lock (_lifecycleLock)
         {
-            const string msg = "invalid registration: Id and Name are required";
-            SetState(BridgeMode.Failed, null, null, msg);
-            _logger.Warn($"[EchoExpress.Bridge] {msg}");
-            return BridgeAttachResult.Failed(msg);
-        }
-
-        // 若此前已挂载，先清理旧注册避免重复 ID 冲突
-        if (IsAttached)
-            Detach();
-
-        Type? registryType = _useExplicitRegistryType
-            ? _explicitRegistryType
-            : DiscoverRegistryType();
-
-        if (registryType == null)
-        {
-            SetState(BridgeMode.Standalone, null, null, null);
-            _logger.Info($"[EchoExpress.Bridge] 未检测到 SLDataAPI，'{registration.Id}' 将以独立模式运行（Standalone）。");
-            return BridgeAttachResult.Standalone();
-        }
-
-        MethodInfo? tryRegister = FindTryRegisterMethod(registryType);
-        if (tryRegister == null)
-        {
-            string msg = $"registry type '{registryType.FullName}' does not expose a compatible TryRegister method";
-            SetState(BridgeMode.Failed, null, null, msg);
-            _logger.Warn($"[EchoExpress.Bridge] {msg}");
-            return BridgeAttachResult.Failed(msg);
-        }
-
-        try
-        {
-            ParameterInfo[] regParams = tryRegister.GetParameters();
-            object? adaptedRoutes = BuildAdaptedRoutes(regParams[5].ParameterType, registration.Routes);
-
-            object?[] regArgs =
+            lock (_gate)
             {
-                registration.Id,
-                registration.Name,
-                registration.Version ?? "",
-                registration.Capabilities ?? Array.Empty<string>(),
-                registration.StatusCallback,
-                adaptedRoutes,
-                "",
-            };
-
-            object? regReturn = tryRegister.Invoke(null, regArgs);
-            bool regOk = regReturn is bool b && b;
-            string regError = regArgs[6] as string ?? "";
-
-            if (!regOk)
-            {
-                string err = string.IsNullOrWhiteSpace(regError) ? "TryRegister returned false" : regError;
-                SetState(BridgeMode.Failed, null, null, err);
-                _logger.Warn($"[EchoExpress.Bridge] 向 SLDataAPI 注册 '{registration.Id}' 失败: {err}");
-                return BridgeAttachResult.Failed(err);
+                if (_disposed)
+                    return BridgeAttachResult.Failed("bridge adapter is disposed");
             }
 
-            // 基础注册已成功
-            bool hasActions = registration.Actions != null && registration.Actions.Count > 0;
-            if (!hasActions)
+            if (string.IsNullOrWhiteSpace(registration.Id) || string.IsNullOrWhiteSpace(registration.Name))
             {
-                SetState(BridgeMode.AttachedFull, registryType, registration.Id, null);
-                _logger.Info($"[EchoExpress.Bridge] '{registration.Id}' 已挂载至 SLDataAPI（routes={registration.Routes?.Count ?? 0}, actions=0）。");
-                return BridgeAttachResult.AttachedFull();
+                const string msg = "invalid registration: Id and Name are required";
+                SetState(BridgeMode.Failed, null, null, msg);
+                _logger.Warn($"[EchoExpress.Bridge] {msg}");
+                return BridgeAttachResult.Failed(msg);
             }
 
-            MethodInfo? tryRegisterActions = FindTryRegisterActionsMethod(registryType);
-            if (tryRegisterActions == null)
+            // 若此前已挂载，先清理旧注册避免重复 ID 冲突
+            if (IsAttached)
+                DetachLocked();
+
+            Type? registryType = _useExplicitRegistryType
+                ? _explicitRegistryType
+                : DiscoverRegistryType();
+
+            if (registryType == null)
             {
-                const string degradeReason = "host SLDataAPI does not support TryRegisterActions; degraded to read-only";
-                SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, degradeReason);
-                _logger.Warn($"[EchoExpress.Bridge] 宿主 SLDataAPI 缺少 TryRegisterActions，'{registration.Id}' 已优雅降级为只读挂载。");
-                return BridgeAttachResult.AttachedReadOnly(degradeReason);
+                SetState(BridgeMode.Standalone, null, null, null);
+                _logger.Info($"[EchoExpress.Bridge] 未检测到 SLDataAPI，'{registration.Id}' 将以独立模式运行（Standalone）。");
+                return BridgeAttachResult.Standalone();
+            }
+
+            MethodInfo? tryRegister = FindTryRegisterMethod(registryType);
+            if (tryRegister == null)
+            {
+                string msg = $"registry type '{registryType.FullName}' does not expose a compatible TryRegister method";
+                SetState(BridgeMode.Failed, null, null, msg);
+                _logger.Warn($"[EchoExpress.Bridge] {msg}");
+                return BridgeAttachResult.Failed(msg);
             }
 
             try
             {
-                ParameterInfo[] actParams = tryRegisterActions.GetParameters();
-                Type? adaptedActionExceptionType = FindAdaptedActionExceptionType(registryType);
-                object? adaptedActions = BuildAdaptedActions(
-                    actParams[1].ParameterType,
-                    registration.Actions!,
-                    adaptedActionExceptionType);
+                ParameterInfo[] regParams = tryRegister.GetParameters();
+                object? adaptedRoutes = BuildAdaptedRoutes(regParams[5].ParameterType, registration.Routes);
+                string[] capabilities = ToStringArray(registration.Capabilities);
 
-                object?[] actArgs = { registration.Id, adaptedActions, "" };
-                object? actReturn = tryRegisterActions.Invoke(null, actArgs);
-                bool actOk = actReturn is bool ab && ab;
-                string actError = actArgs[2] as string ?? "";
-
-                if (!actOk)
+                object?[] regArgs =
                 {
-                    string reason = string.IsNullOrWhiteSpace(actError)
-                        ? "TryRegisterActions returned false; degraded to read-only"
-                        : actError;
-                    SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, reason);
-                    _logger.Warn($"[EchoExpress.Bridge] '{registration.Id}' 动作路由注册失败（{reason}），已优雅降级为只读挂载。");
-                    return BridgeAttachResult.AttachedReadOnly(reason);
+                    registration.Id,
+                    registration.Name,
+                    registration.Version ?? "",
+                    capabilities,
+                    registration.StatusCallback,
+                    adaptedRoutes,
+                    "",
+                };
+
+                object? regReturn = tryRegister.Invoke(null, regArgs);
+                bool regOk = regReturn is bool b && b;
+                string regError = regArgs[6] as string ?? "";
+
+                if (!regOk)
+                {
+                    string err = string.IsNullOrWhiteSpace(regError) ? "TryRegister returned false" : regError;
+                    SetState(BridgeMode.Failed, null, null, err);
+                    _logger.Warn($"[EchoExpress.Bridge] 向 SLDataAPI 注册 '{registration.Id}' 失败: {err}");
+                    return BridgeAttachResult.Failed(err);
                 }
 
-                SetState(BridgeMode.AttachedFull, registryType, registration.Id, null);
-                _logger.Info($"[EchoExpress.Bridge] '{registration.Id}' 已完整挂载至 SLDataAPI（routes={registration.Routes?.Count ?? 0}, actions={registration.Actions!.Count}）。");
-                return BridgeAttachResult.AttachedFull();
+                // 基础注册已成功
+                bool hasActions = registration.Actions != null && registration.Actions.Count > 0;
+                if (!hasActions)
+                {
+                    SetState(BridgeMode.AttachedFull, registryType, registration.Id, null);
+                    _logger.Info($"[EchoExpress.Bridge] '{registration.Id}' 已挂载至 SLDataAPI（routes={registration.Routes?.Count ?? 0}, actions=0）。");
+                    return BridgeAttachResult.AttachedFull();
+                }
+
+                MethodInfo? tryRegisterActions = FindTryRegisterActionsMethod(registryType);
+                if (tryRegisterActions == null)
+                {
+                    const string degradeReason = "host SLDataAPI does not support TryRegisterActions; degraded to read-only";
+                    SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, degradeReason);
+                    _logger.Warn($"[EchoExpress.Bridge] 宿主 SLDataAPI 缺少 TryRegisterActions，'{registration.Id}' 已优雅降级为只读挂载。");
+                    return BridgeAttachResult.AttachedReadOnly(degradeReason);
+                }
+
+                try
+                {
+                    ParameterInfo[] actParams = tryRegisterActions.GetParameters();
+                    Type? adaptedActionExceptionType = FindAdaptedActionExceptionType(registryType);
+                    object? adaptedActions = BuildAdaptedActions(
+                        actParams[1].ParameterType,
+                        registration.Actions!,
+                        adaptedActionExceptionType);
+
+                    object?[] actArgs = { registration.Id, adaptedActions, "" };
+                    object? actReturn = tryRegisterActions.Invoke(null, actArgs);
+                    bool actOk = actReturn is bool ab && ab;
+                    string actError = actArgs[2] as string ?? "";
+
+                    if (!actOk)
+                    {
+                        string reason = string.IsNullOrWhiteSpace(actError)
+                            ? "TryRegisterActions returned false; degraded to read-only"
+                            : actError;
+                        SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, reason);
+                        _logger.Warn($"[EchoExpress.Bridge] '{registration.Id}' 动作路由注册失败（{reason}），已优雅降级为只读挂载。");
+                        return BridgeAttachResult.AttachedReadOnly(reason);
+                    }
+
+                    SetState(BridgeMode.AttachedFull, registryType, registration.Id, null);
+                    _logger.Info($"[EchoExpress.Bridge] '{registration.Id}' 已完整挂载至 SLDataAPI（routes={registration.Routes?.Count ?? 0}, actions={registration.Actions!.Count}）。");
+                    return BridgeAttachResult.AttachedFull();
+                }
+                catch (TargetInvocationException tie) when (tie.InnerException is MissingMethodException or TypeLoadException)
+                {
+                    string reason = $"host SLDataAPI actions incompatible ({tie.InnerException.GetType().Name}); degraded to read-only";
+                    SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, reason);
+                    _logger.Warn($"[EchoExpress.Bridge] '{registration.Id}' 宿主动作接口不兼容，已优雅降级为只读挂载: {tie.InnerException.Message}");
+                    return BridgeAttachResult.AttachedReadOnly(reason);
+                }
+                catch (Exception actEx)
+                {
+                    Exception root = Unwrap(actEx);
+                    string reason = $"TryRegisterActions threw {root.GetType().Name}: {root.Message}";
+                    SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, reason);
+                    _logger.Warn($"[EchoExpress.Bridge] '{registration.Id}' 动作路由注册异常，已优雅降级为只读挂载: {root.Message}");
+                    return BridgeAttachResult.AttachedReadOnly(reason);
+                }
             }
-            catch (TargetInvocationException tie) when (tie.InnerException is MissingMethodException or TypeLoadException)
+            catch (Exception ex)
             {
-                string reason = $"host SLDataAPI actions incompatible ({tie.InnerException.GetType().Name}); degraded to read-only";
-                SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, reason);
-                _logger.Warn($"[EchoExpress.Bridge] '{registration.Id}' 宿主动作接口不兼容，已优雅降级为只读挂载: {tie.InnerException.Message}");
-                return BridgeAttachResult.AttachedReadOnly(reason);
+                Exception root = Unwrap(ex);
+                string err = $"{root.GetType().Name}: {root.Message}";
+                SetState(BridgeMode.Failed, null, null, err);
+                _logger.Error($"[EchoExpress.Bridge] 向 SLDataAPI 注册 '{registration.Id}' 时发生异常: {err}");
+                return BridgeAttachResult.Failed(err);
             }
-            catch (Exception actEx)
-            {
-                Exception root = Unwrap(actEx);
-                string reason = $"TryRegisterActions threw {root.GetType().Name}: {root.Message}";
-                SetState(BridgeMode.AttachedReadOnly, registryType, registration.Id, reason);
-                _logger.Warn($"[EchoExpress.Bridge] '{registration.Id}' 动作路由注册异常，已优雅降级为只读挂载: {root.Message}");
-                return BridgeAttachResult.AttachedReadOnly(reason);
-            }
-        }
-        catch (Exception ex)
-        {
-            Exception root = Unwrap(ex);
-            string err = $"{root.GetType().Name}: {root.Message}";
-            SetState(BridgeMode.Failed, null, null, err);
-            _logger.Error($"[EchoExpress.Bridge] 向 SLDataAPI 注册 '{registration.Id}' 时发生异常: {err}");
-            return BridgeAttachResult.Failed(err);
         }
     }
 
@@ -284,6 +296,22 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
     /// 从 SLDataAPI 注销当前插件（幂等、安全、不抛异常）。
     /// </summary>
     public bool Detach()
+    {
+        lock (_lifecycleLock)
+            return DetachLocked();
+    }
+
+    public void Dispose()
+    {
+        lock (_lifecycleLock)
+        {
+            lock (_gate)
+                _disposed = true;
+            DetachLocked();
+        }
+    }
+
+    private bool DetachLocked()
     {
         Type? registryType;
         string? registeredId;
@@ -320,8 +348,6 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
         }
     }
 
-    public void Dispose() => Detach();
-
     private void SetState(BridgeMode mode, Type? registryType, string? registeredId, string? error)
     {
         lock (_gate)
@@ -341,7 +367,7 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
         for (int i = 0; i < methods.Length; i++)
         {
             MethodInfo m = methods[i];
-            if (!string.Equals(m.Name, "TryRegister", StringComparison.Ordinal))
+            if (m.IsGenericMethodDefinition || !string.Equals(m.Name, "TryRegister", StringComparison.Ordinal))
                 continue;
             if (m.ReturnType != typeof(bool))
                 continue;
@@ -352,6 +378,12 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
             if (p[0].ParameterType != typeof(string) ||
                 p[1].ParameterType != typeof(string) ||
                 p[2].ParameterType != typeof(string))
+                continue;
+            if (!p[3].ParameterType.IsAssignableFrom(typeof(string[])))
+                continue;
+            if (!p[4].ParameterType.IsAssignableFrom(typeof(Func<string?>)))
+                continue;
+            if (!IsCompatibleAdaptedCollectionParam(p[5].ParameterType, isAction: false))
                 continue;
             if (!p[6].IsOut || p[6].ParameterType != typeof(string).MakeByRefType())
                 continue;
@@ -367,7 +399,7 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
         for (int i = 0; i < methods.Length; i++)
         {
             MethodInfo m = methods[i];
-            if (!string.Equals(m.Name, "TryRegisterActions", StringComparison.Ordinal))
+            if (m.IsGenericMethodDefinition || !string.Equals(m.Name, "TryRegisterActions", StringComparison.Ordinal))
                 continue;
             if (m.ReturnType != typeof(bool))
                 continue;
@@ -377,12 +409,74 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
                 continue;
             if (p[0].ParameterType != typeof(string))
                 continue;
+            if (!IsCompatibleAdaptedCollectionParam(p[1].ParameterType, isAction: true))
+                continue;
             if (!p[2].IsOut || p[2].ParameterType != typeof(string).MakeByRefType())
                 continue;
 
             return m;
         }
         return null;
+    }
+
+    private static bool IsCompatibleAdaptedCollectionParam(Type paramType, bool isAction)
+    {
+        Type? elementType = ExtractEnumerableElementType(paramType);
+        if (elementType == null || elementType.IsAbstract || elementType.IsInterface || elementType.IsValueType)
+            return false;
+        if (elementType.GetConstructor(Type.EmptyTypes) == null)
+            return false;
+
+        Type listType = typeof(List<>).MakeGenericType(elementType);
+        if (!paramType.IsAssignableFrom(listType))
+            return false;
+
+        PropertyInfo? pathProp = elementType.GetProperty("Path", BindingFlags.Public | BindingFlags.Instance);
+        PropertyInfo? handlerProp = elementType.GetProperty("Handler", BindingFlags.Public | BindingFlags.Instance);
+        if (pathProp == null || !pathProp.CanWrite || pathProp.PropertyType != typeof(string))
+            return false;
+        if (handlerProp == null || !handlerProp.CanWrite)
+            return false;
+
+        return isAction
+            ? IsCompatibleActionDelegateType(handlerProp.PropertyType)
+            : IsCompatibleRouteDelegateType(handlerProp.PropertyType);
+    }
+
+    private static bool IsCompatibleRouteDelegateType(Type delegateType)
+    {
+        if (!typeof(Delegate).IsAssignableFrom(delegateType))
+            return false;
+        MethodInfo? invoke = delegateType.GetMethod("Invoke");
+        if (invoke == null || invoke.ReturnType != typeof(string))
+            return false;
+        ParameterInfo[] pars = invoke.GetParameters();
+        if (pars.Length == 0)
+            return true;
+        return pars.Length == 1 && !pars[0].ParameterType.IsByRef;
+    }
+
+    private static bool IsCompatibleActionDelegateType(Type delegateType)
+    {
+        if (!typeof(Delegate).IsAssignableFrom(delegateType))
+            return false;
+        MethodInfo? invoke = delegateType.GetMethod("Invoke");
+        if (invoke == null || invoke.ReturnType != typeof(string))
+            return false;
+        ParameterInfo[] pars = invoke.GetParameters();
+        return pars.Length == 1 && !pars[0].ParameterType.IsByRef;
+    }
+
+    private static string[] ToStringArray(IReadOnlyList<string>? items)
+    {
+        if (items == null || items.Count == 0)
+            return Array.Empty<string>();
+        if (items is string[] arr)
+            return arr;
+        string[] copy = new string[items.Count];
+        for (int i = 0; i < items.Count; i++)
+            copy[i] = items[i];
+        return copy;
     }
 
     private static MethodInfo? FindUnregisterMethod(Type registryType)
@@ -434,6 +528,10 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
 
         PropertyInfo? pathProp = elementType.GetProperty("Path", BindingFlags.Public | BindingFlags.Instance);
         PropertyInfo? handlerProp = elementType.GetProperty("Handler", BindingFlags.Public | BindingFlags.Instance);
+        if (pathProp == null || !pathProp.CanWrite || pathProp.PropertyType != typeof(string))
+            throw new InvalidOperationException($"adapted route type '{elementType.FullName}' lacks a writable string Path property");
+        if (handlerProp == null || !handlerProp.CanWrite)
+            throw new InvalidOperationException($"adapted route type '{elementType.FullName}' lacks a writable Handler property");
 
         for (int i = 0; i < routes.Count; i++)
         {
@@ -441,15 +539,13 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
             if (route == null || string.IsNullOrWhiteSpace(route.Path) || route.Handler == null)
                 continue;
 
-            object adapted = Activator.CreateInstance(elementType)!;
-            pathProp?.SetValue(adapted, route.Path);
+            Delegate? del = BuildRouteDelegate(handlerProp.PropertyType, route);
+            if (del == null)
+                throw new InvalidOperationException($"adapted route Handler delegate '{handlerProp.PropertyType.FullName}' is incompatible");
 
-            if (handlerProp != null && handlerProp.CanWrite)
-            {
-                Delegate? del = BuildRouteDelegate(handlerProp.PropertyType, route);
-                if (del != null)
-                    handlerProp.SetValue(adapted, del);
-            }
+            object adapted = Activator.CreateInstance(elementType)!;
+            pathProp.SetValue(adapted, route.Path);
+            handlerProp.SetValue(adapted, del);
 
             list.Add(adapted);
         }
@@ -472,6 +568,10 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
         PropertyInfo? pathProp = elementType.GetProperty("Path", BindingFlags.Public | BindingFlags.Instance);
         PropertyInfo? descProp = elementType.GetProperty("Description", BindingFlags.Public | BindingFlags.Instance);
         PropertyInfo? handlerProp = elementType.GetProperty("Handler", BindingFlags.Public | BindingFlags.Instance);
+        if (pathProp == null || !pathProp.CanWrite || pathProp.PropertyType != typeof(string))
+            throw new InvalidOperationException($"adapted action type '{elementType.FullName}' lacks a writable string Path property");
+        if (handlerProp == null || !handlerProp.CanWrite)
+            throw new InvalidOperationException($"adapted action type '{elementType.FullName}' lacks a writable Handler property");
 
         for (int i = 0; i < actions.Count; i++)
         {
@@ -479,16 +579,15 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
             if (action == null || string.IsNullOrWhiteSpace(action.Path) || action.Handler == null)
                 continue;
 
-            object adapted = Activator.CreateInstance(elementType)!;
-            pathProp?.SetValue(adapted, action.Path);
-            descProp?.SetValue(adapted, action.Description ?? "");
+            Delegate? del = BuildActionDelegate(handlerProp.PropertyType, action, adaptedActionExceptionType);
+            if (del == null)
+                throw new InvalidOperationException($"adapted action Handler delegate '{handlerProp.PropertyType.FullName}' is incompatible");
 
-            if (handlerProp != null && handlerProp.CanWrite)
-            {
-                Delegate? del = BuildActionDelegate(handlerProp.PropertyType, action, adaptedActionExceptionType);
-                if (del != null)
-                    handlerProp.SetValue(adapted, del);
-            }
+            object adapted = Activator.CreateInstance(elementType)!;
+            pathProp.SetValue(adapted, action.Path);
+            if (descProp != null && descProp.CanWrite && descProp.PropertyType == typeof(string))
+                descProp.SetValue(adapted, action.Description ?? "");
+            handlerProp.SetValue(adapted, del);
 
             list.Add(adapted);
         }
@@ -498,13 +597,10 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
 
     private static Delegate? BuildRouteDelegate(Type delegateType, BridgeRoute route)
     {
-        if (!typeof(Delegate).IsAssignableFrom(delegateType))
+        if (!IsCompatibleRouteDelegateType(delegateType))
             return null;
 
-        MethodInfo? invoke = delegateType.GetMethod("Invoke");
-        if (invoke == null || invoke.ReturnType != typeof(string))
-            return null;
-
+        MethodInfo invoke = delegateType.GetMethod("Invoke")!;
         ParameterInfo[] pars = invoke.GetParameters();
         if (pars.Length == 1)
         {
@@ -532,17 +628,11 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
         BridgeAction action,
         Type? adaptedActionExceptionType)
     {
-        if (!typeof(Delegate).IsAssignableFrom(delegateType))
+        if (!IsCompatibleActionDelegateType(delegateType))
             return null;
 
-        MethodInfo? invoke = delegateType.GetMethod("Invoke");
-        if (invoke == null || invoke.ReturnType != typeof(string))
-            return null;
-
+        MethodInfo invoke = delegateType.GetMethod("Invoke")!;
         ParameterInfo[] pars = invoke.GetParameters();
-        if (pars.Length != 1)
-            return null;
-
         ParameterExpression reqParam = Expression.Parameter(pars[0].ParameterType, "req");
         Expression call = Expression.Call(
             InvokeActionHelperMethod,
@@ -668,12 +758,11 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
 
     private static Type? ExtractEnumerableElementType(Type type)
     {
-        if (type.IsGenericType)
-        {
-            Type[] args = type.GetGenericArguments();
-            if (args.Length == 1)
-                return args[0];
-        }
+        if (type == typeof(string) || !typeof(IEnumerable).IsAssignableFrom(type))
+            return null;
+
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+            return type.GetGenericArguments()[0];
 
         foreach (Type iface in type.GetInterfaces())
         {

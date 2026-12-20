@@ -425,4 +425,103 @@ public sealed class VoiceBridgeTests : IDisposable
         Assert.True(bridge.Detach());
         Assert.Null(FakeLegacyVoiceRegistry.Get("echoexpress"));
     }
+
+    [Theory]
+    [InlineData("limit=%ZZ")]
+    [InlineData("limit=%2")]
+    [InlineData("limit=%")]
+    [InlineData("%ZZ=1&limit=1")]
+    [InlineData("a=%E0%A4%A&limit=1")]
+    [InlineData("limit=+1+")]
+    [InlineData("limit=-999999")]
+    [InlineData("limit=999999999999999999999")]
+    public void CatalogRoute_MalformedPercentEncodingAndEdgeQueries_DoNotThrow(string query)
+    {
+        File.WriteAllBytes(Path.Combine(_tempDir, RecordingFiles.ZipFileName("voice_round_1_20261219_100000")), new byte[128]);
+        File.WriteAllBytes(Path.Combine(_tempDir, RecordingFiles.ZipFileName("voice_round_2_20261219_100500")), new byte[128]);
+
+        var cfg = new VoiceConfig { VoiceRecordDir = _tempDir, SlDataApiBridgeEnabled = true };
+        var runtime = new FakeVoiceRuntime(cfg, _tempDir);
+        using var bridge = new EchoExpressSlDataApiBridge(runtime, typeof(FakeVoiceRegistry), version: "1.0.0");
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        AdaptedRoute catalogRoute = FakeVoiceRegistry.Get("echoexpress")!.Routes.Single(r => r.Path == "catalog");
+        string? raw = catalogRoute.Handler!(new AdaptedRouteRequest
+        {
+            PluginId = "echoexpress",
+            Path = "catalog",
+            Query = query,
+        });
+
+        Assert.NotNull(raw);
+        JObject json = JObject.Parse(raw!);
+        Assert.True(json["ok"]!.Value<bool>());
+        Assert.NotNull(json["data"]!["recordings"]);
+    }
+
+    [Fact]
+    public void CatalogRoute_OversizedQueryString_DoesNotThrow()
+    {
+        var cfg = new VoiceConfig { VoiceRecordDir = _tempDir, SlDataApiBridgeEnabled = true };
+        var runtime = new FakeVoiceRuntime(cfg, _tempDir);
+        using var bridge = new EchoExpressSlDataApiBridge(runtime, typeof(FakeVoiceRegistry), version: "1.0.0");
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        string longQuery = "pad=" + new string('x', 16384) + "&limit=5";
+        AdaptedRoute catalogRoute = FakeVoiceRegistry.Get("echoexpress")!.Routes.Single(r => r.Path == "catalog");
+        JObject json = JObject.Parse(catalogRoute.Handler!(new AdaptedRouteRequest
+        {
+            PluginId = "echoexpress",
+            Path = "catalog",
+            Query = longQuery,
+        })!);
+        Assert.True(json["ok"]!.Value<bool>());
+    }
+
+    [Fact]
+    public void Bridge_DisablingConfigAndReattaching_DetachesExistingRegistration()
+    {
+        var cfg = new VoiceConfig { VoiceRecordDir = _tempDir, SlDataApiBridgeEnabled = true };
+        var runtime = new FakeVoiceRuntime(cfg, _tempDir);
+        using var bridge = new EchoExpressSlDataApiBridge(runtime, typeof(FakeVoiceRegistry), version: "1.0.0");
+
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+        Assert.NotNull(FakeVoiceRegistry.Get("echoexpress"));
+
+        cfg.SlDataApiBridgeEnabled = false;
+        BridgeAttachResult res = bridge.Attach();
+        Assert.Equal(BridgeMode.Standalone, res.Mode);
+        Assert.False(bridge.IsAttached);
+        Assert.Null(FakeVoiceRegistry.Get("echoexpress"));
+    }
+
+    [Fact]
+    public void AuthPolicy_BlankBearerDoesNotShadowCustomHeaderAndNullConfigFailsClosed()
+    {
+        string raw = "GET /ws HTTP/1.1\r\nAuthorization: Bearer    \r\nX-DNTOF-Voice-Key: fallback-secret\r\n\r\n";
+        Assert.Equal("fallback-secret", VoiceAuthPolicy.ExtractTokenFromRawHeader(raw));
+
+        Assert.False(VoiceAuthPolicy.TryAuthenticate(null!, "any", out _, out string code));
+        Assert.Equal(VoiceLocalization.CodeInternalError, code);
+    }
+
+    private sealed class OverloadedContainsKeyTarget
+    {
+        private readonly object _present;
+        public OverloadedContainsKeyTarget(object present) => _present = present;
+        public bool ContainsKey(int id) => id == 1;
+        public int ContainsKey(string s) => s.Length;
+        public bool ContainsKey(object key) => ReferenceEquals(key, _present);
+    }
+
+    [Fact]
+    public void LandlineCallProbe_OverloadedContainsKey_ResolvesCompatibleMethodWithoutAmbiguousMatch()
+    {
+        object present = new object();
+        object absent = new object();
+        var target = new OverloadedContainsKeyTarget(present);
+
+        Assert.True(LandlineCallProbe.EvaluateIsOnLandline(target, present));
+        Assert.False(LandlineCallProbe.EvaluateIsOnLandline(target, absent));
+    }
 }

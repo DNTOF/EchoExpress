@@ -20,7 +20,7 @@ public static class LandlineCallProbe
     private static int _cacheState;
     private static IDictionary? _cachedStaticDict;
     private static MemberInfo? _cachedMember;
-    private static readonly ConcurrentDictionary<Type, MethodInfo?> FallbackContainsKeyCache = new();
+    private static readonly ConcurrentDictionary<(Type DictType, Type KeyType), MethodInfo?> FallbackContainsKeyCache = new();
 
     public static bool? TryIsOnLandline(object? referenceHub)
     {
@@ -50,12 +50,8 @@ public static class LandlineCallProbe
                 return dict.Contains(referenceHub);
 
             MethodInfo? containsKey = FallbackContainsKeyCache.GetOrAdd(
-                syncPhoneUsersObj.GetType(),
-                t =>
-                {
-                    MethodInfo? m = t.GetMethod("ContainsKey", BindingFlags.Public | BindingFlags.Instance);
-                    return m != null && m.GetParameters().Length == 1 ? m : null;
-                });
+                (syncPhoneUsersObj.GetType(), referenceHub.GetType()),
+                key => FindCompatibleContainsKey(key.DictType, key.KeyType));
             if (containsKey != null)
             {
                 object? res = containsKey.Invoke(syncPhoneUsersObj, new[] { referenceHub });
@@ -65,6 +61,23 @@ public static class LandlineCallProbe
         }
         catch { }
 
+        return null;
+    }
+
+    private static MethodInfo? FindCompatibleContainsKey(Type dictType, Type keyType)
+    {
+        MethodInfo[] methods = dictType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+        for (int i = 0; i < methods.Length; i++)
+        {
+            MethodInfo m = methods[i];
+            if (m.IsGenericMethodDefinition || !string.Equals(m.Name, "ContainsKey", StringComparison.Ordinal))
+                continue;
+            if (m.ReturnType != typeof(bool))
+                continue;
+            ParameterInfo[] pars = m.GetParameters();
+            if (pars.Length == 1 && pars[0].ParameterType.IsAssignableFrom(keyType))
+                return m;
+        }
         return null;
     }
 

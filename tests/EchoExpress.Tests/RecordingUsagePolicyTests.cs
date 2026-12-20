@@ -3,7 +3,10 @@
 
 using System;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using EchoExpress;
+using EchoExpress.Services;
 using Newtonsoft.Json.Linq;
 using Xunit;
 
@@ -137,5 +140,42 @@ public sealed class RecordingUsagePolicyTests : IDisposable
         Assert.Equal(1200L, mAfter.TotalBytes);
         Assert.Equal(RecordingUsageTransition.Recovered, tracker.Update(mAfter, 2400L, out var sRecovered));
         Assert.False(sRecovered.Exceeded);
+    }
+
+    [Fact]
+    public void UsageService_StopDuringInFlightScan_DiscardsStaleResultAndSuppressesCallback()
+    {
+        string voiceRoot = Path.Combine(_tempDir, "VoiceStopRace");
+        Directory.CreateDirectory(voiceRoot);
+        File.WriteAllBytes(Path.Combine(voiceRoot, "voice_round_1_20261212_100000.zip"), new byte[4096]);
+
+        using var enteredProvider = new ManualResetEventSlim(false);
+        using var allowFinish = new ManualResetEventSlim(false);
+        int transitionCallbacks = 0;
+
+        var svc = new RecordingUsageService();
+        svc.Init(
+            dirProvider: () =>
+            {
+                enteredProvider.Set();
+                allowFinish.Wait(TimeSpan.FromSeconds(5));
+                return voiceRoot;
+            },
+            thresholdProvider: () => 1024L,
+            onTransition: (_, _) => Interlocked.Increment(ref transitionCallbacks),
+            scheduleInitialScan: false);
+
+        RecordingUsageStatus? result = new RecordingUsageStatus(1, 1, 1, true);
+        var scanThread = new Thread(() => result = svc.ScanNow(notifyIfChanged: true)) { IsBackground = true };
+        scanThread.Start();
+        Assert.True(enteredProvider.Wait(TimeSpan.FromSeconds(3)));
+
+        svc.Stop();
+        allowFinish.Set();
+
+        Assert.True(scanThread.Join(TimeSpan.FromSeconds(5)));
+        Assert.Null(result);
+        Assert.Null(svc.Latest);
+        Assert.Equal(0, Volatile.Read(ref transitionCallbacks));
     }
 }

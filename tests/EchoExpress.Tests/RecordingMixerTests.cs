@@ -388,4 +388,30 @@ public sealed class RecordingMixerTests : IDisposable
         }
         fs.Write(pcm, 0, pcm.Length);
     }
+
+    [Fact]
+    public void ExtremeDurationAndTimestamps_ClampWithoutOverflowingToNegative()
+    {
+        long maxSamples = RecordingMixer.ComputeTotalSamples(long.MaxValue);
+        Assert.Equal(RecordingMixer.MaxTotalSamples, maxSamples);
+        Assert.True(RecordingMixer.WavHeaderSize + maxSamples * RecordingMixer.BytesPerSample > 0);
+
+        long hugeByDiv = RecordingMixer.ComputeTotalSamples(long.MaxValue / RecordingMixer.SamplesPerMs);
+        Assert.Equal(RecordingMixer.MaxTotalSamples, hugeByDiv);
+        Assert.True(RecordingMixer.WavHeaderSize + hugeByDiv * RecordingMixer.BytesPerSample > 0);
+
+        long fromDouble = RecordingMixer.MsToSample(1e30);
+        Assert.Equal(RecordingMixer.MaxTotalSamples, fromDouble);
+        Assert.Equal(0L, RecordingMixer.MsToSample(double.NaN));
+        Assert.Equal(0L, RecordingMixer.MsToSample(double.PositiveInfinity));
+
+        var part = new IndexedPart("p1", 1e30, long.MaxValue - 10, 0, 1000);
+        Assert.Equal(long.MaxValue, part.RoundEndSample);
+
+        string wavPath = Path.Combine(_tempDir, "small.wav");
+        WriteTrackWav(wavPath, new short[] { 100, 200 });
+        using var fileSource = new FileTrackSampleSource(new Dictionary<string, string> { ["p1"] = wavPath });
+        short[] dst = new short[8];
+        Assert.Equal(0, fileSource.ReadSamples("p1", long.MaxValue - 1, dst, 8));
+    }
 }

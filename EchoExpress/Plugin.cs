@@ -61,14 +61,10 @@ public sealed class Plugin : LabApi.Loader.Features.Plugins.Plugin<VoiceConfig>
             dirProvider: () => VoiceRecorder.EffectiveDir,
             thresholdProvider: () => (Config ?? cfg).VoiceRecordWarnTotalBytes);
 
-        string? lastZipPath = null;
-        VoiceRecorder.OnZipFinalized = zipPath => lastZipPath = zipPath;
-        VoiceRecorder.OnRoundFinalized = roundBase =>
+        VoiceRecorder.OnRoundFinalizedWithZip = (roundBase, zipPath) =>
         {
             _usageService?.ScheduleScan();
-            string? zip = lastZipPath;
-            lastZipPath = null;
-            EchoExpressApi.RaiseRecordingRoundFinalized(roundBase, zip);
+            EchoExpressApi.RaiseRecordingRoundFinalized(roundBase, zipPath);
         };
 
         LabApi.Events.Handlers.ServerEvents.RoundStarted += OnRoundStarted;
@@ -115,6 +111,7 @@ public sealed class Plugin : LabApi.Loader.Features.Plugins.Plugin<VoiceConfig>
         SafeExecute(() => VoiceRecorder.EndRound(waitFinalize: true));
         VoiceRecorder.OnZipFinalized = null;
         VoiceRecorder.OnRoundFinalized = null;
+        VoiceRecorder.OnRoundFinalizedWithZip = null;
         SafeExecute(() => _usageService?.Stop());
         _usageService = null;
         _catalog = null;

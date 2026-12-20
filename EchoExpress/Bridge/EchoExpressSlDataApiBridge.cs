@@ -73,7 +73,11 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
     public BridgeAttachResult Attach()
     {
         if (!_runtime.Config.SlDataApiBridgeEnabled)
+        {
+            if (_adapter.IsAttached)
+                _adapter.Detach();
             return BridgeAttachResult.Standalone();
+        }
 
         var registration = new BridgeRegistration
         {
@@ -292,13 +296,47 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
             int eq = pair.IndexOf('=');
             if (eq <= 0)
                 continue;
-            string k = Uri.UnescapeDataString(pair.Substring(0, eq)).Trim();
-            if (!k.Equals(key, StringComparison.OrdinalIgnoreCase))
+            string? k = TrySafeUnescapeQueryPart(pair.Substring(0, eq));
+            if (k == null || !k.Equals(key, StringComparison.OrdinalIgnoreCase))
                 continue;
-            string v = Uri.UnescapeDataString(pair.Substring(eq + 1)).Trim();
-            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            string? v = TrySafeUnescapeQueryPart(pair.Substring(eq + 1));
+            if (v != null && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
                 return parsed;
         }
         return null;
     }
+
+    private static string? TrySafeUnescapeQueryPart(string raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            return "";
+
+        for (int i = 0; i < raw.Length; i++)
+        {
+            if (raw[i] == '%')
+            {
+                if (i + 2 >= raw.Length || !IsHexDigit(raw[i + 1]) || !IsHexDigit(raw[i + 2]))
+                    return null;
+                i += 2;
+            }
+        }
+
+        try
+        {
+            return Uri.UnescapeDataString(raw.Replace('+', ' ')).Trim();
+        }
+        catch (UriFormatException)
+        {
+            return null;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsHexDigit(char c) =>
+        (c >= '0' && c <= '9') ||
+        (c >= 'a' && c <= 'f') ||
+        (c >= 'A' && c <= 'F');
 }

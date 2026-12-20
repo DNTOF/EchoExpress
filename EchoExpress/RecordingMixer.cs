@@ -56,7 +56,8 @@ public readonly struct IndexedPart
     public long RoundStartSample { get; }
     public long TrackSampleOffset { get; }
     public long SampleCount { get; }
-    public long RoundEndSample => RoundStartSample + SampleCount;
+    public long RoundEndSample =>
+        SampleCount >= long.MaxValue - RoundStartSample ? long.MaxValue : RoundStartSample + SampleCount;
 
     public IndexedPart(string trackId, double startMs, long roundStartSample, long trackSampleOffset, long sampleCount)
     {
@@ -424,6 +425,9 @@ public sealed class FileTrackSampleSource : ITrackSampleSource
         if (fs == null)
             return 0;
 
+        if (trackSampleOffset > (long.MaxValue - _dataOffset) / RecordingMixer.BytesPerSample)
+            return 0;
+
         long bytePos = _dataOffset + trackSampleOffset * RecordingMixer.BytesPerSample;
         long fileLen = fs.Length;
         if (bytePos >= fileLen)
@@ -552,20 +556,24 @@ public static class RecordingMixer
     public const int DefaultWindowSamples = 32768;
     public const int SoftClipKnee = 24576;
     public const double SoftClipHeadroom = 8191.0;
+    public const long MaxTotalSamples = (long.MaxValue - WavHeaderSize) / BytesPerSample;
 
     public static long MsToSample(double ms)
     {
         if (ms <= 0.0 || double.IsNaN(ms) || double.IsInfinity(ms))
             return 0L;
-        return (long)Math.Round(ms * SamplesPerMs, MidpointRounding.AwayFromZero);
+        double scaled = ms * SamplesPerMs;
+        if (scaled >= MaxTotalSamples)
+            return MaxTotalSamples;
+        return (long)Math.Round(scaled, MidpointRounding.AwayFromZero);
     }
 
     public static long ComputeTotalSamples(long durationMs)
     {
         if (durationMs <= 0L)
             return 0L;
-        if (durationMs > long.MaxValue / SamplesPerMs)
-            return long.MaxValue / BytesPerSample - WavHeaderSize;
+        if (durationMs > MaxTotalSamples / SamplesPerMs)
+            return MaxTotalSamples;
         return durationMs * SamplesPerMs;
     }
 

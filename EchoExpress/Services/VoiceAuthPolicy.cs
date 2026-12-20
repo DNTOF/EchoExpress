@@ -40,7 +40,11 @@ public static class VoiceAuthPolicy
             {
                 const string prefix = "Bearer ";
                 if (val.Length > prefix.Length && val.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                    bearer = val.Substring(prefix.Length).Trim();
+                {
+                    string candidate = val.Substring(prefix.Length).Trim();
+                    if (candidate.Length > 0)
+                        bearer = candidate;
+                }
             }
             else if (name.Equals("X-DNTOF-Voice-Key", StringComparison.OrdinalIgnoreCase))
             {

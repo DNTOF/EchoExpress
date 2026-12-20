@@ -43,21 +43,25 @@ public static class VoiceService
     private static string _boundAddress = "0.0.0.0";
     private static int _maxClients = DefaultMaxClients;
 
+    private static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+    private static double NowSec => Clock.Elapsed.TotalSeconds;
+    private static readonly object StateLock = new object();
+
     private static readonly List<VoiceClient> Clients = new();
     private static readonly Queue<PcmPacket> OutQueue = new();
     private static readonly Dictionary<uint, VoiceChat.Codec.OpusDecoder> Decoders = new();
     private static readonly Dictionary<uint, VoiceChat.Codec.OpusDecoder> MimicryDecoders = new();
     private static readonly Dictionary<uint, VoiceActivity> Activities = new();
-    private static readonly Dictionary<uint, float> LastPacketTime = new();
+    private static readonly Dictionary<uint, double> LastPacketTime = new();
     private static readonly Dictionary<uint, ulong> DupSeen = new();
     private static readonly Dictionary<uint, ulong> MimicryDupSeen = new();
 
     private static int _pktCount;
     private static long _totalPackets;
-    private static float _lastStatsLog;
-    private static float _lastHeartbeat;
-    private static float _lastWarnLog;
-    private static float _lastConnLog;
+    private static double _lastStatsLog;
+    private static double _lastHeartbeat;
+    private static double _lastWarnLog;
+    private static double _lastConnLog;
 
     public static bool IsRunning => _running;
     public static int BoundPort => _boundPort;
@@ -69,29 +73,31 @@ public static class VoiceService
 
     public static IReadOnlyList<EchoSpeakerSnapshot> GetActiveSpeakersSnapshot()
     {
-        if (Activities.Count == 0)
-            return Array.Empty<EchoSpeakerSnapshot>();
-
-        float now = 0f;
-        try { now = UnityEngine.Time.time; } catch { }
+        double now = NowSec;
         DateTime utcNow = DateTime.UtcNow;
-        var list = new List<EchoSpeakerSnapshot>(Activities.Count);
-        foreach (var kv in Activities)
+        lock (StateLock)
         {
-            VoiceActivity a = kv.Value;
-            double ageSec = Math.Max(0.0, now - a.LastSeen);
-            list.Add(new EchoSpeakerSnapshot(
-                netId: kv.Key,
-                playerId: a.PlayerId,
-                userId: a.UserId,
-                nickname: a.Nickname,
-                role: a.Role,
-                roleCode: a.RoleCode,
-                channel: a.Channel,
-                onLandline: a.OnLandline,
-                lastSeenUtc: utcNow.AddSeconds(-ageSec)));
+            if (Activities.Count == 0)
+                return Array.Empty<EchoSpeakerSnapshot>();
+
+            var list = new List<EchoSpeakerSnapshot>(Activities.Count);
+            foreach (var kv in Activities)
+            {
+                VoiceActivity a = kv.Value;
+                double ageSec = Math.Max(0.0, now - a.LastSeen);
+                list.Add(new EchoSpeakerSnapshot(
+                    netId: kv.Key,
+                    playerId: a.PlayerId,
+                    userId: a.UserId,
+                    nickname: a.Nickname,
+                    role: a.Role,
+                    roleCode: a.RoleCode,
+                    channel: a.Channel,
+                    onLandline: a.OnLandline,
+                    lastSeenUtc: utcNow.AddSeconds(-ageSec)));
+            }
+            return list;
         }
-        return list;
     }
 
     public static void Start(VoiceConfig config)
@@ -145,11 +151,17 @@ public static class VoiceService
         if (_coroutine.IsRunning) Timing.KillCoroutines(_coroutine);
         try { _listener?.Stop(); } catch { }
         _listener = null;
-        foreach (var c in Clients)
+        List<VoiceClient> clientsToDispose;
+        lock (StateLock)
+        {
+            clientsToDispose = new List<VoiceClient>(Clients);
+            Clients.Clear();
+            Activities.Clear();
+        }
+        foreach (var c in clientsToDispose)
         {
             try { c.Dispose(); } catch { }
         }
-        Clients.Clear();
         OutQueue.Clear();
         foreach (var d in Decoders.Values)
         {
@@ -161,7 +173,6 @@ public static class VoiceService
             try { d.Dispose(); } catch { }
         }
         MimicryDecoders.Clear();
-        Activities.Clear();
         LastPacketTime.Clear();
         DupSeen.Clear();
         MimicryDupSeen.Clear();
@@ -169,7 +180,7 @@ public static class VoiceService
 
     public static void HandleIncoming(Player? player, VoiceMessage msg)
     {
-        if (!_running || player == null)
+        if (!_running || player == null || msg.Data == null || msg.DataLength <= 0)
             return;
 
         ReferenceHub? speaker = msg.Speaker;
@@ -235,7 +246,7 @@ public static class VoiceService
         catch { }
 #endif
 
-        float now = UnityEngine.Time.time;
+        double now = NowSec;
 
         string roleText = VoiceLocalization.T("未知", "Unknown");
         string roleCode = "";
@@ -262,7 +273,6 @@ public static class VoiceService
 
         bool? onLandline = LandlineCallProbe.TryIsOnLandline(speaker);
 
-        bool becameActive = !Activities.ContainsKey(netId);
         var activity = new VoiceActivity
         {
             PlayerId = playerId,
@@ -274,7 +284,12 @@ public static class VoiceService
             OnLandline = onLandline,
             LastSeen = now,
         };
-        Activities[netId] = activity;
+        bool becameActive;
+        lock (StateLock)
+        {
+            becameActive = !Activities.ContainsKey(netId);
+            Activities[netId] = activity;
+        }
 
         if (becameActive)
         {
@@ -296,19 +311,19 @@ public static class VoiceService
 
         _pktCount++;
         Interlocked.Increment(ref _totalPackets);
-        if (now - _lastStatsLog > 10f)
+        if (now - _lastStatsLog > 10.0)
         {
             _lastStatsLog = now;
-            VoiceLog.Debug($"[EchoExpress] 语音流活跃: 近10秒 {_pktCount} 包, 最近说话者={player.Nickname} channel={effectiveChannel} samples={samples} clients={Clients.Count}");
+            VoiceLog.Debug($"[EchoExpress] 语音流活跃: 近10秒 {_pktCount} 包, 最近说话者={player.Nickname} channel={effectiveChannel} samples={samples} clients={CountAuthenticated()}");
             _pktCount = 0;
         }
 
         if (CountAuthenticated() == 0) return;
 
         bool newBurst = false;
-        if (LastPacketTime.TryGetValue(netId, out float lastT))
+        if (LastPacketTime.TryGetValue(netId, out double lastT))
         {
-            if (now - lastT > 0.8f) newBurst = true;
+            if (now - lastT > 0.8) newBurst = true;
         }
         else newBurst = true;
         LastPacketTime[netId] = now;
@@ -335,22 +350,26 @@ public static class VoiceService
     {
         try
         {
-            if (Decoders.Count == 0 && MimicryDecoders.Count == 0 && Activities.Count == 0 &&
-                LastPacketTime.Count == 0 && DupSeen.Count == 0 && MimicryDupSeen.Count == 0)
-                return;
-
-            float now = UnityEngine.Time.time;
+            double now = NowSec;
             List<uint>? stale = null;
-            foreach (var kv in Activities)
+            lock (StateLock)
             {
-                if (now - kv.Value.LastSeen > 6f)
-                    (stale ??= new List<uint>()).Add(kv.Key);
+                if (Decoders.Count == 0 && MimicryDecoders.Count == 0 && Activities.Count == 0 &&
+                    LastPacketTime.Count == 0 && DupSeen.Count == 0 && MimicryDupSeen.Count == 0)
+                    return;
+
+                foreach (var kv in Activities)
+                {
+                    if (now - kv.Value.LastSeen > 6.0)
+                        (stale ??= new List<uint>()).Add(kv.Key);
+                }
+                CollectOrphanedNetIds(Decoders.Keys, ref stale);
+                CollectOrphanedNetIds(MimicryDecoders.Keys, ref stale);
+                CollectOrphanedNetIds(DupSeen.Keys, ref stale);
+                CollectOrphanedNetIds(MimicryDupSeen.Keys, ref stale);
+                CollectOrphanedNetIds(LastPacketTime.Keys, ref stale);
             }
-            CollectOrphanedNetIds(Decoders.Keys, ref stale);
-            CollectOrphanedNetIds(MimicryDecoders.Keys, ref stale);
-            CollectOrphanedNetIds(DupSeen.Keys, ref stale);
-            CollectOrphanedNetIds(MimicryDupSeen.Keys, ref stale);
-            CollectOrphanedNetIds(LastPacketTime.Keys, ref stale);
+
             if (stale != null)
             {
                 foreach (uint netId in stale)
@@ -365,9 +384,17 @@ public static class VoiceService
                         try { mdec.Dispose(); } catch { }
                         MimicryDecoders.Remove(netId);
                     }
-                    if (Activities.TryGetValue(netId, out var gone))
+                    VoiceActivity? gone = null;
+                    lock (StateLock)
                     {
-                        Activities.Remove(netId);
+                        if (Activities.TryGetValue(netId, out var found))
+                        {
+                            gone = found;
+                            Activities.Remove(netId);
+                        }
+                    }
+                    if (gone != null)
+                    {
                         EchoExpressApi.RaiseSpeakerActivityChanged(
                             new EchoSpeakerSnapshot(
                                 netId, gone.PlayerId, gone.UserId, gone.Nickname,
@@ -422,7 +449,8 @@ public static class VoiceService
                     try { sock.Close(); } catch { }
                     continue;
                 }
-                Clients.Add(new VoiceClient(sock));
+                lock (StateLock)
+                    Clients.Add(new VoiceClient(sock));
                 RateLimitedInfo("语音监听客户端已连接", CountAuthenticated());
             }
         }
@@ -431,30 +459,48 @@ public static class VoiceService
             RateLimitedWarn($"[EchoExpress] 语音 Accept 异常: {ex.Message}");
         }
 
-        for (int i = Clients.Count - 1; i >= 0; i--)
+        List<VoiceClient> snapshot;
+        lock (StateLock)
+            snapshot = new List<VoiceClient>(Clients);
+
+        List<VoiceClient>? dead = null;
+        for (int i = snapshot.Count - 1; i >= 0; i--)
         {
-            VoiceClient c = Clients[i];
+            VoiceClient c = snapshot[i];
             try
             {
                 c.Pump();
                 if (!c.IsOpen || c.HandshakeTimedOut)
                 {
                     try { c.Dispose(); } catch { }
-                    Clients.RemoveAt(i);
+                    (dead ??= new List<VoiceClient>()).Add(c);
                 }
             }
             catch
             {
                 try { c.Dispose(); } catch { }
-                Clients.RemoveAt(i);
+                (dead ??= new List<VoiceClient>()).Add(c);
             }
         }
+
+        if (dead != null)
+        {
+            lock (StateLock)
+            {
+                for (int i = 0; i < dead.Count; i++)
+                    Clients.Remove(dead[i]);
+            }
+        }
+
+        List<VoiceClient> sendSnapshot;
+        lock (StateLock)
+            sendSnapshot = new List<VoiceClient>(Clients);
 
         int sent = 0;
         while (OutQueue.Count > 0 && sent < 32)
         {
             PcmPacket pkt = OutQueue.Dequeue();
-            foreach (var c in Clients)
+            foreach (var c in sendSnapshot)
             {
                 if (c.IsOpen && c.Authenticated)
                     c.SendVoice(pkt);
@@ -464,34 +510,39 @@ public static class VoiceService
 
         Cleanup();
 
-        float now = UnityEngine.Time.time;
-        if (now - _lastHeartbeat > 300f)
+        double now = NowSec;
+        if (now - _lastHeartbeat > 300.0)
         {
             _lastHeartbeat = now;
-            VoiceLog.Debug($"[EchoExpress] 语音心跳: 累计语音包={TotalPackets}, 已鉴权监听={CountAuthenticated()}/{_maxClients}, 握手中={CountPending()}/{MaxPendingClients}, 活跃说话者={Activities.Count}");
+            int activeSpeakers = CountActiveSpeakers();
+            VoiceLog.Debug($"[EchoExpress] 语音心跳: 累计语音包={TotalPackets}, 已鉴权监听={CountAuthenticated()}/{_maxClients}, 握手中={CountPending()}/{MaxPendingClients}, 活跃说话者={activeSpeakers}");
         }
     }
 
     public static string BuildStatusJson()
     {
+        double now = NowSec;
         var sb = new StringBuilder();
         sb.Append("{\"ok\":true,\"speakers\":[");
         bool first = true;
-        foreach (var kv in Activities)
+        lock (StateLock)
         {
-            if (UnityEngine.Time.time - kv.Value.LastSeen > 1.5f) continue;
-            if (!first) sb.Append(',');
-            first = false;
-            sb.Append("{\"playerid\":").Append(kv.Value.PlayerId)
-              .Append(",\"nickname\":\"").Append(JsonEscape(kv.Value.Nickname))
-              .Append("\",\"userid\":\"").Append(JsonEscape(kv.Value.UserId))
-              .Append("\",\"role\":\"").Append(JsonEscape(kv.Value.Role))
-              .Append("\",\"channel\":").Append(kv.Value.Channel)
-              .Append(",\"role_code\":\"").Append(JsonEscape(kv.Value.RoleCode))
-              .Append('"');
-            if (kv.Value.OnLandline.HasValue)
-                sb.Append(",\"on_landline\":").Append(kv.Value.OnLandline.Value ? "true" : "false");
-            sb.Append('}');
+            foreach (var kv in Activities)
+            {
+                if (now - kv.Value.LastSeen > 1.5) continue;
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append("{\"playerid\":").Append(kv.Value.PlayerId)
+                  .Append(",\"nickname\":\"").Append(JsonEscape(kv.Value.Nickname))
+                  .Append("\",\"userid\":\"").Append(JsonEscape(kv.Value.UserId))
+                  .Append("\",\"role\":\"").Append(JsonEscape(kv.Value.Role))
+                  .Append("\",\"channel\":").Append(kv.Value.Channel)
+                  .Append(",\"role_code\":\"").Append(JsonEscape(kv.Value.RoleCode))
+                  .Append('"');
+                if (kv.Value.OnLandline.HasValue)
+                    sb.Append(",\"on_landline\":").Append(kv.Value.OnLandline.Value ? "true" : "false");
+                sb.Append('}');
+            }
         }
         sb.Append("],\"lang\":\"").Append(JsonEscape(VoiceLocalization.Language)).Append("\"}");
         return sb.ToString();
@@ -499,34 +550,42 @@ public static class VoiceService
 
     private static int CountAuthenticated()
     {
-        int n = 0;
-        foreach (var c in Clients)
+        lock (StateLock)
         {
-            if (c.Authenticated) n++;
+            int n = 0;
+            foreach (var c in Clients)
+            {
+                if (c.Authenticated) n++;
+            }
+            return n;
         }
-        return n;
     }
 
     private static int CountPending()
     {
-        int n = 0;
-        foreach (var c in Clients)
+        lock (StateLock)
         {
-            if (c.IsOpen && !c.Authenticated) n++;
+            int n = 0;
+            foreach (var c in Clients)
+            {
+                if (c.IsOpen && !c.Authenticated) n++;
+            }
+            return n;
         }
-        return n;
     }
 
     private static int CountActiveSpeakers()
     {
-        int n = 0;
-        float now = 0f;
-        try { now = UnityEngine.Time.time; } catch { }
-        foreach (var kv in Activities)
+        double now = NowSec;
+        lock (StateLock)
         {
-            if (now - kv.Value.LastSeen <= 1.5f) n++;
+            int n = 0;
+            foreach (var kv in Activities)
+            {
+                if (now - kv.Value.LastSeen <= 1.5) n++;
+            }
+            return n;
         }
-        return n;
     }
 
     internal sealed class PcmPacket
@@ -551,13 +610,13 @@ public static class VoiceService
         public string RoleCode = "";
         public byte Channel;
         public bool? OnLandline;
-        public float LastSeen;
+        public double LastSeen;
     }
 
     private static void RateLimitedWarn(string message)
     {
-        float now = UnityEngine.Time.time;
-        if (now - _lastWarnLog > 10f)
+        double now = NowSec;
+        if (now - _lastWarnLog > 10.0)
         {
             _lastWarnLog = now;
             VoiceLog.Warn(message);
@@ -566,8 +625,8 @@ public static class VoiceService
 
     private static void RateLimitedInfo(string what, int count)
     {
-        float now = UnityEngine.Time.time;
-        if (now - _lastConnLog > 10f)
+        double now = NowSec;
+        if (now - _lastConnLog > 10.0)
         {
             _lastConnLog = now;
             VoiceLog.Debug($"[EchoExpress] {what} (共 {count})");
@@ -583,7 +642,7 @@ public static class VoiceService
         private int _state; // 0=HTTP 待握手 1=已握手 -1=已关闭
         private int _frameSeq;
         private readonly Dictionary<ushort, string> _speakerKeys = new();
-        private float _unwritableSince = -1f;
+        private double _unwritableSince = -1.0;
         private readonly int _connectedTick = Environment.TickCount;
 
         public bool IsOpen => _socket.Connected && _state >= 0;
@@ -618,8 +677,21 @@ public static class VoiceService
                     if (headerEnd >= 0)
                     {
                         string header = Encoding.ASCII.GetString(_inBuf, 0, headerEnd);
-                        _inLen = 0;
+                        int remaining = _inLen - headerEnd;
+                        if (remaining > 0)
+                            Array.Copy(_inBuf, headerEnd, _inBuf, 0, remaining);
+                        _inLen = remaining;
                         HandleHttp(header);
+                        if (_state == 1 && _inLen > 0)
+                            ProcessWsFrames();
+                    }
+                    else if (_inLen >= _inBuf.Length)
+                    {
+                        SendHttp("431 Request Header Fields Too Large", "application/json",
+                            VoiceErrorJson(
+                                VoiceLocalization.T("请求头过大", "Request header fields too large"),
+                                VoiceLocalization.CodeBadRequest));
+                        _state = -1;
                     }
                 }
                 else if (_state == 1)
@@ -712,8 +784,9 @@ public static class VoiceService
             }
             if (wsKey == null) return false;
 
+            using var sha1 = SHA1.Create();
             string accept = Convert.ToBase64String(
-                SHA1.Create().ComputeHash(Encoding.ASCII.GetBytes(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+                sha1.ComputeHash(Encoding.ASCII.GetBytes(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
 
             string response =
                 "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -749,7 +822,7 @@ public static class VoiceService
                     off = 10;
                 }
 
-                if (len > MaxMessageBytes)
+                if (len < 0 || len > MaxMessageBytes)
                 {
                     _state = -1;
                     return;
@@ -833,9 +906,9 @@ public static class VoiceService
                 return false;
             }
 
-            if (_unwritableSince < 0f)
-                _unwritableSince = UnityEngine.Time.time;
-            else if (UnityEngine.Time.time - _unwritableSince > UnwritableDropSec)
+            if (_unwritableSince < 0.0)
+                _unwritableSince = NowSec;
+            else if (NowSec - _unwritableSince > UnwritableDropSec)
                 _state = -1;
             return false;
         }
@@ -906,8 +979,10 @@ public static class VoiceService
         }
     }
 
-    private static ulong FnvHash(byte[] data, int len)
+    private static ulong FnvHash(byte[]? data, int len)
     {
+        if (data == null || len <= 0)
+            return 14695981039346656037UL;
         ulong h = 14695981039346656037UL;
         int n = len < data.Length ? len : data.Length;
         for (int i = 0; i < n; i++)
