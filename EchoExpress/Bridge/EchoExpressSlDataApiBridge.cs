@@ -46,6 +46,7 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
     private readonly SlDataApiBridgeAdapter _adapter;
     private readonly object _usageLock = new object();
     private bool _usageSubscribed;
+    private RecordingUsageStatus? _lastPublishedUsage;
 
     public BridgeMode Mode => _adapter.Mode;
     public bool IsAttached => _adapter.IsAttached;
@@ -134,15 +135,7 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
         if (result.Mode == BridgeMode.AttachedFull || result.Mode == BridgeMode.AttachedReadOnly)
         {
             SubscribeUsageEvents();
-            RecordingUsageStatus? current = _runtime.UsageService.Latest;
-            if (current != null)
-            {
-                PublishUsageToHost(current, current.Exceeded ? RecordingUsageTransition.Exceeded : RecordingUsageTransition.None);
-            }
-            else if (_runtime.UsageService.IsRunning)
-            {
-                _runtime.UsageService.ScheduleScan();
-            }
+            PublishCurrentUsageOrScheduleScan();
         }
         else
         {
@@ -182,7 +175,40 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
                 return;
             _runtime.UsageService.ScanCompleted -= OnUsageScanCompleted;
             _usageSubscribed = false;
+            _lastPublishedUsage = null;
         }
+    }
+
+    private void PublishCurrentUsageOrScheduleScan()
+    {
+        if (TryPublishCachedUsage())
+            return;
+
+        if (!_runtime.UsageService.IsRunning)
+            return;
+
+        // 尚无缓存时：若初扫已在排队/执行，订阅后的 ScanCompleted 会发布一次；否则再派发扫描。
+        if (_runtime.UsageService.HasPendingOrActiveScan)
+        {
+            TryPublishCachedUsage();
+            return;
+        }
+
+        _runtime.UsageService.ScheduleScan();
+        // 扫描若已同步完成，补发缓存；与 ScanCompleted 交叉时由快照去重保证只发布一次。
+        TryPublishCachedUsage();
+    }
+
+    private bool TryPublishCachedUsage()
+    {
+        RecordingUsageStatus? current = _runtime.UsageService.Latest;
+        if (current == null)
+            return false;
+
+        PublishUsageToHost(
+            current,
+            current.Exceeded ? RecordingUsageTransition.Exceeded : RecordingUsageTransition.None);
+        return true;
     }
 
     private void OnUsageScanCompleted(RecordingUsageStatus status, RecordingUsageTransition transition)
@@ -198,7 +224,17 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
             RecordingUsageTransition.Recovered => "recovered",
             _ => "none",
         };
-        _adapter.PublishRecordingUsage(status.ToWsEventPayload().ToString(Formatting.None), transitionName);
+
+        lock (_usageLock)
+        {
+            if (!_usageSubscribed)
+                return;
+            // 同一扫描快照只向宿主发布一次，避免 Attach 缓存补发与 ScanCompleted 交叉重复推送。
+            if (ReferenceEquals(_lastPublishedUsage, status))
+                return;
+            _lastPublishedUsage = status;
+            _adapter.PublishRecordingUsage(status.ToWsEventPayload().ToString(Formatting.None), transitionName);
+        }
     }
 
     public string BuildStatusJson()

@@ -28,6 +28,10 @@ public sealed class RecordingUsageService
     public RecordingUsageStatus? Latest => _latest;
     public bool IsRunning => _running;
 
+    /// <summary>是否已有扫描在排队或正在后台执行。供桥接在尚无缓存时避免重复派发初扫。</summary>
+    public bool HasPendingOrActiveScan =>
+        Volatile.Read(ref _workerActive) != 0 || Volatile.Read(ref _rescanPending) != 0;
+
     /// <summary>每次扫描完成后触发（含 None / Exceeded / Recovered），供 SLDataAPI 桥接同步缓存与状态跃迁推送。</summary>
     public event Action<RecordingUsageStatus, RecordingUsageTransition>? ScanCompleted;
 
