@@ -142,6 +142,33 @@ public static class VoiceService
         if (config == null) return;
         _config = config;
         _maxClients = Math.Max(1, Math.Min(64, config.MaxClients > 0 ? config.MaxClients : DefaultMaxClients));
+
+        List<VoiceClient> snapshot;
+        lock (StateLock)
+            snapshot = new List<VoiceClient>(Clients);
+
+        List<VoiceClient>? revoked = null;
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            VoiceClient c = snapshot[i];
+            if (!c.Authenticated)
+                continue;
+            if (!VoiceAuthPolicy.TryAuthenticate(config, c.SuppliedToken, out _, out _))
+            {
+                try { c.Dispose(); } catch { }
+                (revoked ??= new List<VoiceClient>()).Add(c);
+            }
+        }
+
+        if (revoked != null)
+        {
+            lock (StateLock)
+            {
+                for (int i = 0; i < revoked.Count; i++)
+                    Clients.Remove(revoked[i]);
+            }
+            VoiceLog.Info($"[EchoExpress] 语音鉴权配置已变更，已断开 {revoked.Count} 个不再有效的监听连接");
+        }
     }
 
     public static void Stop()
@@ -641,12 +668,14 @@ public static class VoiceService
         private int _inLen;
         private int _state; // 0=HTTP 待握手 1=已握手 -1=已关闭
         private int _frameSeq;
+        private string? _suppliedToken;
         private readonly Dictionary<ushort, string> _speakerKeys = new();
         private double _unwritableSince = -1.0;
         private readonly int _connectedTick = Environment.TickCount;
 
         public bool IsOpen => _socket.Connected && _state >= 0;
         public bool Authenticated => _state == 1;
+        public string? SuppliedToken => _suppliedToken;
         public bool HandshakeTimedOut =>
             _state == 0 && unchecked(Environment.TickCount - _connectedTick) > (int)(HandshakeTimeoutSec * 1000);
 
@@ -727,17 +756,20 @@ public static class VoiceService
             string? token = VoiceAuthPolicy.ExtractTokenFromRawHeader(header);
             if (!VoiceAuthPolicy.TryAuthenticate(_config, token, out string authErr, out string authCode))
             {
-                VoiceLog.Warn($"[EchoExpress] 鉴权失败 from {clientIp}: {authErr}");
+                RateLimitedWarn($"[EchoExpress] 鉴权失败 from {VoiceLogSanitizer.SanitizeLine(clientIp)}: {authErr}");
                 SendHttp("401 Unauthorized", "application/json", VoiceErrorJson(authErr, authCode));
                 _state = -1;
                 return;
             }
+            _suppliedToken = token;
 
             string pathOnly = path;
             int q = pathOnly.IndexOf('?');
             if (q >= 0) pathOnly = pathOnly.Substring(0, q);
 
-            if (method == "GET" && pathOnly.StartsWith("/ws", StringComparison.OrdinalIgnoreCase))
+            if (method == "GET" &&
+                (pathOnly.Equals("/ws", StringComparison.OrdinalIgnoreCase) ||
+                 pathOnly.Equals("/ws/", StringComparison.OrdinalIgnoreCase)))
             {
                 if (CountAuthenticated() >= _maxClients)
                 {
@@ -755,11 +787,20 @@ public static class VoiceService
                         "{\"type\":\"hello\",\"sampleRate\":48000,\"channels\":1,\"format\":\"float32\"," +
                         "\"lang\":\"" + JsonEscape(VoiceLocalization.Language) + "\"}"));
                 }
-                else _state = -1;
+                else
+                {
+                    SendHttp("400 Bad Request", "application/json",
+                        VoiceErrorJson(
+                            VoiceLocalization.T("无效 WebSocket 握手请求头", "Invalid WebSocket upgrade headers"),
+                            VoiceLocalization.CodeBadRequest));
+                    _state = -1;
+                }
                 return;
             }
 
-            if (method == "GET" && pathOnly.StartsWith("/status", StringComparison.OrdinalIgnoreCase))
+            if (method == "GET" &&
+                (pathOnly.Equals("/status", StringComparison.OrdinalIgnoreCase) ||
+                 pathOnly.Equals("/status/", StringComparison.OrdinalIgnoreCase)))
             {
                 SendHttp("200 OK", "application/json", BuildStatusJson());
                 _state = -1;
@@ -774,15 +815,32 @@ public static class VoiceService
         private bool TryHandshake(string header)
         {
             string? wsKey = null;
-            foreach (var line in header.Split('\n'))
+            bool hasUpgradeWebSocket = false;
+            bool hasConnectionUpgrade = false;
+            foreach (var rawLine in header.Split('\n'))
             {
+                string line = rawLine.TrimEnd('\r');
                 int idx = line.IndexOf(':');
                 if (idx <= 0) continue;
                 string name = line.Substring(0, idx).Trim();
+                string val = line.Substring(idx + 1).Trim();
                 if (name.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
-                    wsKey = line.Substring(idx + 1).Trim();
+                    wsKey = val;
+                else if (name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase) &&
+                         val.Equals("websocket", StringComparison.OrdinalIgnoreCase))
+                    hasUpgradeWebSocket = true;
+                else if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase) &&
+                         val.IndexOf("upgrade", StringComparison.OrdinalIgnoreCase) >= 0)
+                    hasConnectionUpgrade = true;
             }
-            if (wsKey == null) return false;
+            if (!hasUpgradeWebSocket || !hasConnectionUpgrade || string.IsNullOrEmpty(wsKey) || wsKey!.Length > 64)
+                return false;
+            for (int i = 0; i < wsKey.Length; i++)
+            {
+                char ch = wsKey[i];
+                if (ch <= 0x20 || ch >= 0x7F)
+                    return false;
+            }
 
             using var sha1 = SHA1.Create();
             string accept = Convert.ToBase64String(
@@ -807,6 +865,16 @@ public static class VoiceService
                 int opcode = b0 & 0x0F;
                 bool masked = (b1 & 0x80) != 0;
                 long len = b1 & 0x7F;
+                if (!masked)
+                {
+                    _state = -1;
+                    return;
+                }
+                if ((opcode & 0x08) != 0 && len > 125)
+                {
+                    _state = -1;
+                    return;
+                }
                 int off = 2;
                 if (len == 126)
                 {

@@ -44,6 +44,8 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
     private readonly IVoiceBridgeRuntime _runtime;
     private readonly string _version;
     private readonly SlDataApiBridgeAdapter _adapter;
+    private readonly object _usageLock = new object();
+    private bool _usageSubscribed;
 
     public BridgeMode Mode => _adapter.Mode;
     public bool IsAttached => _adapter.IsAttached;
@@ -74,6 +76,7 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
     {
         if (!_runtime.Config.SlDataApiBridgeEnabled)
         {
+            UnsubscribeUsageEvents();
             if (_adapter.IsAttached)
                 _adapter.Detach();
             return BridgeAttachResult.Standalone();
@@ -127,12 +130,76 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
             },
         };
 
-        return _adapter.TryAttach(registration);
+        BridgeAttachResult result = _adapter.TryAttach(registration);
+        if (result.Mode == BridgeMode.AttachedFull || result.Mode == BridgeMode.AttachedReadOnly)
+        {
+            SubscribeUsageEvents();
+            RecordingUsageStatus? current = _runtime.UsageService.Latest;
+            if (current != null)
+            {
+                PublishUsageToHost(current, current.Exceeded ? RecordingUsageTransition.Exceeded : RecordingUsageTransition.None);
+            }
+            else if (_runtime.UsageService.IsRunning)
+            {
+                _runtime.UsageService.ScheduleScan();
+            }
+        }
+        else
+        {
+            UnsubscribeUsageEvents();
+        }
+        return result;
     }
 
-    public bool Detach() => _adapter.Detach();
+    public bool Detach()
+    {
+        UnsubscribeUsageEvents();
+        return _adapter.Detach();
+    }
 
-    public void Dispose() => _adapter.Dispose();
+    public void Dispose()
+    {
+        UnsubscribeUsageEvents();
+        _adapter.Dispose();
+    }
+
+    private void SubscribeUsageEvents()
+    {
+        lock (_usageLock)
+        {
+            if (_usageSubscribed)
+                return;
+            _runtime.UsageService.ScanCompleted += OnUsageScanCompleted;
+            _usageSubscribed = true;
+        }
+    }
+
+    private void UnsubscribeUsageEvents()
+    {
+        lock (_usageLock)
+        {
+            if (!_usageSubscribed)
+                return;
+            _runtime.UsageService.ScanCompleted -= OnUsageScanCompleted;
+            _usageSubscribed = false;
+        }
+    }
+
+    private void OnUsageScanCompleted(RecordingUsageStatus status, RecordingUsageTransition transition)
+    {
+        PublishUsageToHost(status, transition);
+    }
+
+    private void PublishUsageToHost(RecordingUsageStatus status, RecordingUsageTransition transition)
+    {
+        string transitionName = transition switch
+        {
+            RecordingUsageTransition.Exceeded => "exceeded",
+            RecordingUsageTransition.Recovered => "recovered",
+            _ => "none",
+        };
+        _adapter.PublishRecordingUsage(status.ToWsEventPayload().ToString(Formatting.None), transitionName);
+    }
 
     public string BuildStatusJson()
     {

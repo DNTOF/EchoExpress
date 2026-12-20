@@ -478,4 +478,33 @@ public sealed class RecordingCatalogTests : IDisposable
         byte[] hash = sha.ComputeHash(data);
         return string.Concat(hash.Select(b => b.ToString("x2")));
     }
+
+    [Fact]
+    public void TryResolveSafeFilePath_And_List_RejectSymlinks()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        string outsideDir = Path.Combine(Path.GetTempPath(), "echo_outside_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outsideDir);
+        try
+        {
+            string secretFile = Path.Combine(outsideDir, "secret.zip");
+            File.WriteAllText(secretFile, "secret-data");
+            const string id = "voice_round_99_20261220_120000";
+            string linkPath = Path.Combine(_tempDir, RecordingFiles.ZipFileName(id));
+            File.CreateSymbolicLink(linkPath, secretFile);
+
+            var catalog = new RecordingCatalog(_tempDir);
+            Assert.False(catalog.TryResolveSafeFilePath(id, RecordingCatalog.KindZip, out _));
+            RecordingCatalogResult listRes = catalog.List(limit: 50, recordingEnabled: true);
+            Assert.True(listRes.Success);
+            JObject data = Assert.IsType<JObject>(listRes.Data);
+            Assert.Equal(0, data["count"]!.Value<int>());
+        }
+        finally
+        {
+            try { Directory.Delete(outsideDir, recursive: true); } catch { }
+        }
+    }
 }

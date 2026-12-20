@@ -109,7 +109,7 @@ public static class RecordingUsagePolicy
                         try
                         {
                             var fi = new FileInfo(file);
-                            if (!fi.Exists)
+                            if (!fi.Exists || (fi.Attributes & FileAttributes.ReparsePoint) != 0)
                                 continue;
                             totalBytes += Math.Max(0L, fi.Length);
                             fileCount++;
@@ -132,6 +132,8 @@ public static class RecordingUsagePolicy
                     {
                         try
                         {
+                            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                                continue;
                             string fullSub = Path.GetFullPath(sub);
                             if (visitedDirs.Add(fullSub))
                                 stack.Push(fullSub);

@@ -12,6 +12,7 @@ using Xunit;
 
 namespace EchoExpress.Tests;
 
+[Collection("VoiceLogSerial")]
 public sealed class RecordingUsagePolicyTests : IDisposable
 {
     private readonly string _tempDir;
@@ -177,5 +178,72 @@ public sealed class RecordingUsagePolicyTests : IDisposable
         Assert.Null(result);
         Assert.Null(svc.Latest);
         Assert.Equal(0, Volatile.Read(ref transitionCallbacks));
+    }
+
+    private sealed class CapturingVoiceLogSink : IVoiceLogSink
+    {
+        public readonly List<(string Level, string Message)> Entries = new();
+        public void Debug(string message) => Entries.Add(("DEBUG", message));
+        public void Info(string message) => Entries.Add(("INFO", message));
+        public void Warn(string message) => Entries.Add(("WARN", message));
+        public void Error(string message) => Entries.Add(("ERROR", message));
+    }
+
+    [Fact]
+    public void UsageService_LogsWarnOnExceededAndInfoOnRecovered()
+    {
+        string voiceRoot = Path.Combine(_tempDir, "VoiceLogLevels");
+        Directory.CreateDirectory(voiceRoot);
+        string f1 = Path.Combine(voiceRoot, "voice_round_1_20261220_100000.zip");
+        File.WriteAllBytes(f1, new byte[2048]);
+
+        var sink = new CapturingVoiceLogSink();
+        VoiceLog.Configure("Info", false);
+        VoiceLog.SetSink(sink);
+        try
+        {
+            var svc = new RecordingUsageService();
+            svc.Init(() => voiceRoot, () => 1024L, scheduleInitialScan: false);
+
+            svc.ScanNow(notifyIfChanged: true);
+            Assert.Contains(sink.Entries, e => e.Level == "WARN" && e.Message.Contains("告警阈值"));
+
+            File.Delete(f1);
+            svc.ScanNow(notifyIfChanged: true);
+            Assert.Contains(sink.Entries, e => e.Level == "INFO" && e.Message.Contains("回落"));
+        }
+        finally
+        {
+            VoiceLog.SetSink(null);
+        }
+    }
+
+    [Fact]
+    public void ScanDirectory_SkipsSymlinkLoopsAndExternalSymlinks()
+    {
+        string voiceRoot = Path.Combine(_tempDir, "VoiceSymlinkScan");
+        string outsideDir = Path.Combine(_tempDir, "OutsideSymlinkTarget");
+        Directory.CreateDirectory(voiceRoot);
+        Directory.CreateDirectory(outsideDir);
+
+        File.WriteAllBytes(Path.Combine(voiceRoot, "real.wav"), new byte[300]);
+        string outsideFile = Path.Combine(outsideDir, "huge.bin");
+        File.WriteAllBytes(outsideFile, new byte[10_000]);
+
+        try
+        {
+            File.CreateSymbolicLink(Path.Combine(voiceRoot, "linked_outside.wav"), outsideFile);
+            Directory.CreateSymbolicLink(Path.Combine(voiceRoot, "loop_dir"), voiceRoot);
+            Directory.CreateSymbolicLink(Path.Combine(voiceRoot, "outside_dir"), outsideDir);
+        }
+        catch (Exception)
+        {
+            // 若当前平台/权限不支持创建符号链接则跳过断言
+            return;
+        }
+
+        RecordingUsageMeasurement m = RecordingUsagePolicy.ScanDirectory(voiceRoot);
+        Assert.Equal(1, m.FileCount);
+        Assert.Equal(300L, m.TotalBytes);
     }
 }

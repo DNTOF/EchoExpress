@@ -28,6 +28,9 @@ public sealed class RecordingUsageService
     public RecordingUsageStatus? Latest => _latest;
     public bool IsRunning => _running;
 
+    /// <summary>每次扫描完成后触发（含 None / Exceeded / Recovered），供 SLDataAPI 桥接同步缓存与状态跃迁推送。</summary>
+    public event Action<RecordingUsageStatus, RecordingUsageTransition>? ScanCompleted;
+
     public void Init(
         Func<string> dirProvider,
         Func<long> thresholdProvider,
@@ -177,7 +180,25 @@ public sealed class RecordingUsageService
                 InvokeCallbackSafe(onTransition, status, transition);
         }
 
+        InvokeScanCompletedSafe(status, notifyIfChanged ? transition : RecordingUsageTransition.None);
+
         return status;
+    }
+
+    private void InvokeScanCompletedSafe(RecordingUsageStatus status, RecordingUsageTransition transition)
+    {
+        Action<RecordingUsageStatus, RecordingUsageTransition>? handlers = ScanCompleted;
+        if (handlers == null)
+            return;
+
+        foreach (Delegate d in handlers.GetInvocationList())
+        {
+            try { ((Action<RecordingUsageStatus, RecordingUsageTransition>)d)(status, transition); }
+            catch (Exception ex)
+            {
+                VoiceLog.Debug($"[EchoExpress] 录音占用扫描完成回调异常（忽略）: {ex.Message}");
+            }
+        }
     }
 
     private static void InvokeCallbackSafe(

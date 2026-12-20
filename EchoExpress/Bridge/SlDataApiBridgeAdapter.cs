@@ -43,6 +43,7 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
     private readonly Type? _explicitRegistryType;
 
     private Type? _attachedRegistryType;
+    private MethodInfo? _recordingUsagePublishMethod;
     private string? _registeredId;
     private BridgeMode _mode = BridgeMode.Standalone;
     private string? _lastError;
@@ -321,6 +322,7 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
             registryType = _attachedRegistryType;
             registeredId = _registeredId;
             _attachedRegistryType = null;
+            _recordingUsagePublishMethod = null;
             _registeredId = null;
             _mode = BridgeMode.Standalone;
             _lastError = null;
@@ -348,12 +350,48 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
         }
     }
 
+    /// <summary>
+    /// 向同进程 SLDataAPI.Integrations.RecordingUsageBridge 推送录音目录占用状态与状态跃迁（none / exceeded / recovered）。
+    /// 未挂载或宿主为不支持该桥接的旧版 SLDataAPI 时静默返回 false。
+    /// </summary>
+    public bool PublishRecordingUsage(string payloadJson, string transition)
+    {
+        MethodInfo? publishMethod;
+        string? registeredId;
+        lock (_gate)
+        {
+            if (_mode != BridgeMode.AttachedFull && _mode != BridgeMode.AttachedReadOnly)
+                return false;
+            publishMethod = _recordingUsagePublishMethod;
+            registeredId = _registeredId;
+        }
+
+        if (publishMethod == null || string.IsNullOrEmpty(registeredId) || string.IsNullOrWhiteSpace(payloadJson))
+            return false;
+
+        try
+        {
+            object? res = publishMethod.Invoke(null, new object?[] { registeredId, payloadJson, transition ?? "none" });
+            return res is bool b && b;
+        }
+        catch (Exception ex)
+        {
+            Exception root = Unwrap(ex);
+            _logger.Warn($"[EchoExpress.Bridge] 推送录音占用状态至 SLDataAPI 异常（已忽略）: {root.Message}");
+            return false;
+        }
+    }
+
     private void SetState(BridgeMode mode, Type? registryType, string? registeredId, string? error)
     {
+        MethodInfo? usagePublish = (mode == BridgeMode.AttachedFull || mode == BridgeMode.AttachedReadOnly) && registryType != null
+            ? FindRecordingUsagePublishMethod(registryType)
+            : null;
         lock (_gate)
         {
             _mode = mode;
             _attachedRegistryType = registryType;
+            _recordingUsagePublishMethod = usagePublish;
             _registeredId = registeredId;
             _lastError = error;
         }
@@ -511,6 +549,43 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
 
         Type? canonical = TryGetTypeSafe(registryType.Assembly, "SLDataAPI.Integrations.AdaptedActionException");
         return canonical != null && typeof(Exception).IsAssignableFrom(canonical) ? canonical : null;
+    }
+
+    private static MethodInfo? FindRecordingUsagePublishMethod(Type registryType)
+    {
+        Type? bridgeType = FindRecordingUsageBridgeType(registryType);
+        if (bridgeType == null)
+            return null;
+
+        MethodInfo? m = bridgeType.GetMethod(
+            "Publish",
+            BindingFlags.Public | BindingFlags.Static,
+            binder: null,
+            types: new[] { typeof(string), typeof(string), typeof(string) },
+            modifiers: null);
+        return m != null && m.ReturnType == typeof(bool) ? m : null;
+    }
+
+    private static Type? FindRecordingUsageBridgeType(Type registryType)
+    {
+        if (registryType.DeclaringType != null)
+        {
+            Type? nested = registryType.DeclaringType.GetNestedType(
+                "RecordingUsageBridge",
+                BindingFlags.Public | BindingFlags.NonPublic);
+            if (nested != null)
+                return nested;
+        }
+
+        string? ns = registryType.Namespace;
+        if (!string.IsNullOrEmpty(ns))
+        {
+            Type? sibling = TryGetTypeSafe(registryType.Assembly, ns + ".RecordingUsageBridge");
+            if (sibling != null)
+                return sibling;
+        }
+
+        return TryGetTypeSafe(registryType.Assembly, "SLDataAPI.Integrations.RecordingUsageBridge");
     }
 
     // ────────────────── 动态 DTO 与委托适配 ──────────────────
