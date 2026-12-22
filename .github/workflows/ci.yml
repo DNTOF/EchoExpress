@@ -1,0 +1,138 @@
+# EchoExpress 独立 CI：编译插件、运行单元测试，并上传不含游戏程序集的发布制品。
+# LabAPI / SCP:SL Managed DLL 仅在 CI 中下载作编译引用，不入库、不打进制品。
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: echoexpress-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+
+jobs:
+  build-test-package:
+    name: Build, test, and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if git fetch --no-tags --depth 1 origin "refs/pull/${PR_NUMBER}/merge"; then
+              git checkout -q --detach FETCH_HEAD
+            else
+              echo "PR merge 引用不可用，改用 refs/pull/${PR_NUMBER}/head"
+              git fetch --no-tags --depth 1 origin "refs/pull/${PR_NUMBER}/head"
+              git checkout -q --detach FETCH_HEAD
+            fi
+          else
+            git fetch --no-tags --depth 1 origin "${REF}"
+            git checkout -q --detach FETCH_HEAD
+          fi
+          git rev-parse HEAD
+          git status --short
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Reject tracked Managed / game assemblies
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -Ei '\.dll$|SCPSL_Data/|/Managed/'; then
+            echo "仓库不得跟踪 SCP:SL Managed 或其它 DLL。" >&2
+            exit 1
+          fi
+          echo "未跟踪任何 DLL / Managed 程序集。"
+
+      - name: Restore and run unit tests
+        run: |
+          set -euo pipefail
+          dotnet test tests/EchoExpress.Tests/EchoExpress.Tests.csproj -c Release --nologo -warnaserror
+
+      - name: Fetch SCP:SL 15.0 Managed compile references
+        run: bash .github/scripts/ci_fetch_scpsl_managed.sh
+
+      - name: Build EchoExpress (Release)
+        run: |
+          set -euo pipefail
+          test -n "${SCPSL_DIR:-}"
+          test -f "${SCPSL_DIR}/LabApi.dll"
+          test -f "${SCPSL_DIR}/Northwood.SCPSL.dll"
+          dotnet build EchoExpress/EchoExpress.csproj -c Release --nologo \
+            -p:SCPSL_DIR="${SCPSL_DIR}" \
+            -p:EnableSourceControlManagerQueries=false \
+            -warnaserror
+
+      - name: Verify standalone plugin output
+        run: |
+          set -euo pipefail
+          OUT="EchoExpress/bin/Release/net48"
+          test -f "${OUT}/EchoExpress.dll"
+          for forbidden in \
+            Assembly-CSharp.dll \
+            Assembly-CSharp-firstpass.dll \
+            LabApi.dll \
+            Northwood.SCPSL.dll \
+            UnityEngine.dll \
+            UnityEngine.CoreModule.dll \
+            Mirror.dll \
+            SLDataAPI.dll
+          do
+            if [ -f "${OUT}/${forbidden}" ]; then
+              echo "构建输出不应复制编译期引用：${forbidden}" >&2
+              exit 1
+            fi
+          done
+          python3 - << 'PY'
+          from pathlib import Path
+          data = Path("EchoExpress/bin/Release/net48/EchoExpress.dll").read_bytes()
+          needles = [
+              b"SLDataAPI.dll",
+              "SLDataAPI.dll".encode("utf-16le"),
+              b"SLDataAPI, Version=",
+              "SLDataAPI, Version=".encode("utf-16le"),
+          ]
+          if any(needle in data for needle in needles):
+              raise SystemExit("EchoExpress.dll 含有对 SLDataAPI 程序集的硬引用")
+          print("EchoExpress.dll 未硬引用 SLDataAPI.dll")
+          PY
+
+      - name: Package standalone release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cp EchoExpress/bin/Release/net48/EchoExpress.dll artifacts/EchoExpress.dll
+          (
+            cd artifacts
+            sha256sum EchoExpress.dll | tee SHA256SUMS.txt
+          )
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Upload standalone release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EchoExpress-standalone
+          path: |
+            artifacts/EchoExpress.dll
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error

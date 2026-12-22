@@ -7,6 +7,7 @@
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <NoWarn>$(NoWarn);CS0618;CS1591;CS8002</NoWarn>
     <Deterministic>true</Deterministic>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 
   <!-- Linux / macOS 下编译 net48 需要引入 .NET Framework 4.8 参考程序集 -->

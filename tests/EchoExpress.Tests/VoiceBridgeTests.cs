@@ -3,8 +3,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using EchoExpress.Bridge;
 using EchoExpress;
 using EchoExpress.Services;
@@ -13,6 +15,7 @@ using Xunit;
 
 namespace EchoExpress.Tests;
 
+[Collection("VoiceLogSerial")]
 public sealed class VoiceBridgeTests : IDisposable
 {
     private readonly string _tempDir;
@@ -424,5 +427,430 @@ public sealed class VoiceBridgeTests : IDisposable
 
         Assert.True(bridge.Detach());
         Assert.Null(FakeLegacyVoiceRegistry.Get("echoexpress"));
+    }
+
+    [Theory]
+    [InlineData("limit=%ZZ")]
+    [InlineData("limit=%2")]
+    [InlineData("limit=%")]
+    [InlineData("%ZZ=1&limit=1")]
+    [InlineData("a=%E0%A4%A&limit=1")]
+    [InlineData("limit=+1+")]
+    [InlineData("limit=-999999")]
+    [InlineData("limit=999999999999999999999")]
+    public void CatalogRoute_MalformedPercentEncodingAndEdgeQueries_DoNotThrow(string query)
+    {
+        File.WriteAllBytes(Path.Combine(_tempDir, RecordingFiles.ZipFileName("voice_round_1_20261219_100000")), new byte[128]);
+        File.WriteAllBytes(Path.Combine(_tempDir, RecordingFiles.ZipFileName("voice_round_2_20261219_100500")), new byte[128]);
+
+        var cfg = new VoiceConfig { VoiceRecordDir = _tempDir, SlDataApiBridgeEnabled = true };
+        var runtime = new FakeVoiceRuntime(cfg, _tempDir);
+        using var bridge = new EchoExpressSlDataApiBridge(runtime, typeof(FakeVoiceRegistry), version: "1.0.0");
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        AdaptedRoute catalogRoute = FakeVoiceRegistry.Get("echoexpress")!.Routes.Single(r => r.Path == "catalog");
+        string? raw = catalogRoute.Handler!(new AdaptedRouteRequest
+        {
+            PluginId = "echoexpress",
+            Path = "catalog",
+            Query = query,
+        });
+
+        Assert.NotNull(raw);
+        JObject json = JObject.Parse(raw!);
+        Assert.True(json["ok"]!.Value<bool>());
+        Assert.NotNull(json["data"]!["recordings"]);
+    }
+
+    [Fact]
+    public void CatalogRoute_OversizedQueryString_DoesNotThrow()
+    {
+        var cfg = new VoiceConfig { VoiceRecordDir = _tempDir, SlDataApiBridgeEnabled = true };
+        var runtime = new FakeVoiceRuntime(cfg, _tempDir);
+        using var bridge = new EchoExpressSlDataApiBridge(runtime, typeof(FakeVoiceRegistry), version: "1.0.0");
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        string longQuery = "pad=" + new string('x', 16384) + "&limit=5";
+        AdaptedRoute catalogRoute = FakeVoiceRegistry.Get("echoexpress")!.Routes.Single(r => r.Path == "catalog");
+        JObject json = JObject.Parse(catalogRoute.Handler!(new AdaptedRouteRequest
+        {
+            PluginId = "echoexpress",
+            Path = "catalog",
+            Query = longQuery,
+        })!);
+        Assert.True(json["ok"]!.Value<bool>());
+    }
+
+    [Fact]
+    public void Bridge_DisablingConfigAndReattaching_DetachesExistingRegistration()
+    {
+        var cfg = new VoiceConfig { VoiceRecordDir = _tempDir, SlDataApiBridgeEnabled = true };
+        var runtime = new FakeVoiceRuntime(cfg, _tempDir);
+        using var bridge = new EchoExpressSlDataApiBridge(runtime, typeof(FakeVoiceRegistry), version: "1.0.0");
+
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+        Assert.NotNull(FakeVoiceRegistry.Get("echoexpress"));
+
+        cfg.SlDataApiBridgeEnabled = false;
+        BridgeAttachResult res = bridge.Attach();
+        Assert.Equal(BridgeMode.Standalone, res.Mode);
+        Assert.False(bridge.IsAttached);
+        Assert.Null(FakeVoiceRegistry.Get("echoexpress"));
+    }
+
+    [Fact]
+    public void AuthPolicy_BlankBearerDoesNotShadowCustomHeaderAndNullConfigFailsClosed()
+    {
+        string raw = "GET /ws HTTP/1.1\r\nAuthorization: Bearer    \r\nX-DNTOF-Voice-Key: fallback-secret\r\n\r\n";
+        Assert.Equal("fallback-secret", VoiceAuthPolicy.ExtractTokenFromRawHeader(raw));
+
+        Assert.False(VoiceAuthPolicy.TryAuthenticate(null!, "any", out _, out string code));
+        Assert.Equal(VoiceLocalization.CodeInternalError, code);
+    }
+
+    private sealed class OverloadedContainsKeyTarget
+    {
+        private readonly object _present;
+        public OverloadedContainsKeyTarget(object present) => _present = present;
+        public bool ContainsKey(int id) => id == 1;
+        public int ContainsKey(string s) => s.Length;
+        public bool ContainsKey(object key) => ReferenceEquals(key, _present);
+    }
+
+    [Fact]
+    public void LandlineCallProbe_OverloadedContainsKey_ResolvesCompatibleMethodWithoutAmbiguousMatch()
+    {
+        object present = new object();
+        object absent = new object();
+        var target = new OverloadedContainsKeyTarget(present);
+
+        Assert.True(LandlineCallProbe.EvaluateIsOnLandline(target, present));
+        Assert.False(LandlineCallProbe.EvaluateIsOnLandline(target, absent));
+    }
+
+    // ────────────── 模拟宿主：同时暴露 PluginEndpointRegistry 与 RecordingUsageBridge ──────────────
+
+    private static class SimulatedHostWithUsageBridge
+    {
+        public static class PluginEndpointRegistry
+        {
+            private static readonly Dictionary<string, RegistryEntry> Map = new(StringComparer.OrdinalIgnoreCase);
+
+            public static void Clear()
+            {
+                Map.Clear();
+                RecordingUsageBridge.Reset();
+            }
+
+            public static bool TryRegister(
+                string id,
+                string name,
+                string version,
+                IEnumerable<string>? capabilities,
+                Func<string?>? statusCallback,
+                IEnumerable<AdaptedRoute>? routes,
+                out string error)
+            {
+                error = "";
+                if (Map.ContainsKey(id))
+                {
+                    error = "duplicate";
+                    return false;
+                }
+                Map[id] = new RegistryEntry
+                {
+                    Id = id,
+                    Name = name,
+                    Version = version,
+                    Capabilities = capabilities?.ToArray() ?? Array.Empty<string>(),
+                    StatusCallback = statusCallback,
+                    Routes = routes?.ToList() ?? new List<AdaptedRoute>(),
+                };
+                return true;
+            }
+
+            public static bool TryRegisterActions(string id, IEnumerable<AdaptedAction>? actions, out string error)
+            {
+                error = "";
+                if (!Map.TryGetValue(id, out var e))
+                {
+                    error = "not registered";
+                    return false;
+                }
+                e.Actions = actions?.ToList() ?? new List<AdaptedAction>();
+                return true;
+            }
+
+            public static bool Unregister(string id)
+            {
+                bool removed = Map.Remove(id);
+                if (removed && string.Equals(id, "echoexpress", StringComparison.OrdinalIgnoreCase))
+                    RecordingUsageBridge.Clear();
+                return removed;
+            }
+        }
+
+        public static class RecordingUsageBridge
+        {
+            private static readonly object Gate = new object();
+            public static readonly List<(string PluginId, JObject Payload, string Transition)> Published = new();
+            public static JObject? Latest { get; private set; }
+
+            public static void Reset()
+            {
+                lock (Gate)
+                {
+                    Published.Clear();
+                    Latest = null;
+                }
+            }
+
+            public static void Clear()
+            {
+                lock (Gate)
+                    Latest = null;
+            }
+
+            public static bool Publish(string pluginId, string payloadJson, string transition)
+            {
+                JObject obj = JObject.Parse(payloadJson);
+                lock (Gate)
+                {
+                    Latest = (JObject)obj.DeepClone();
+                    Published.Add((pluginId, obj, transition));
+                }
+                return true;
+            }
+
+            public static List<(string PluginId, JObject Payload, string Transition)> SnapshotPublished()
+            {
+                lock (Gate)
+                    return Published.ToList();
+            }
+
+            public static JObject? SnapshotLatest()
+            {
+                lock (Gate)
+                    return Latest == null ? null : (JObject)Latest.DeepClone();
+            }
+        }
+    }
+
+    private static void WaitForCondition(Func<bool> condition, string failureMessage)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (sw.Elapsed > TimeSpan.FromSeconds(5))
+                Assert.Fail(failureMessage);
+            Thread.Sleep(10);
+        }
+    }
+
+    [Fact]
+    public void Bridge_PushesRecordingUsageAndTransitionsToSlDataApiRecordingUsageBridge()
+    {
+        SimulatedHostWithUsageBridge.PluginEndpointRegistry.Clear();
+        string recDir = Path.Combine(_tempDir, "usage_bridge_rec");
+        Directory.CreateDirectory(recDir);
+
+        var cfg = new VoiceConfig
+        {
+            VoiceRecordDir = recDir,
+            VoiceRecordWarnTotalBytes = 1000L,
+            SlDataApiBridgeEnabled = true,
+        };
+        var runtime = new FakeVoiceRuntime(cfg, recDir);
+        using var bridge = new EchoExpressSlDataApiBridge(
+            runtime,
+            typeof(SimulatedHostWithUsageBridge.PluginEndpointRegistry),
+            version: "1.0.0");
+
+        // 先完成一次扫描，让 Attach 走缓存发布，避免与 Latest==null 时的异步初扫竞态。
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+        Assert.NotNull(runtime.UsageService.Latest);
+        Assert.Equal(0L, runtime.UsageService.Latest!.TotalBytes);
+
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        var published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Single(published);
+        Assert.Equal("echoexpress", published[0].PluginId);
+        Assert.Equal("none", published[0].Transition);
+        Assert.Equal(0L, published[0].Payload["total_bytes"]!.Value<long>());
+        Assert.Equal(0, published[0].Payload["file_count"]!.Value<int>());
+
+        // 1. 低于阈值：transition=none，更新缓存
+        string f1 = Path.Combine(recDir, "voice_round_1_20261220_100000.zip");
+        File.WriteAllBytes(f1, new byte[400]);
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+
+        published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Equal(2, published.Count);
+        var p1 = published[1];
+        Assert.Equal("echoexpress", p1.PluginId);
+        Assert.Equal("none", p1.Transition);
+        Assert.Equal(400L, p1.Payload["total_bytes"]!.Value<long>());
+        Assert.Equal(1000L, p1.Payload["warn_total_bytes"]!.Value<long>());
+        Assert.Equal(1, p1.Payload["file_count"]!.Value<int>());
+        Assert.False(p1.Payload["exceeded"]!.Value<bool>());
+
+        // 2. 超过阈值：transition=exceeded
+        string f2 = Path.Combine(recDir, "voice_round_2_20261220_100500.zip");
+        File.WriteAllBytes(f2, new byte[800]);
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+
+        published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Equal(3, published.Count);
+        var p2 = published[2];
+        Assert.Equal("exceeded", p2.Transition);
+        Assert.Equal(1200L, p2.Payload["total_bytes"]!.Value<long>());
+        Assert.Equal(2, p2.Payload["file_count"]!.Value<int>());
+        Assert.True(p2.Payload["exceeded"]!.Value<bool>());
+
+        // 3. 持续超限：transition=none（仍更新 /control/logs/status 缓存，不重复推告警）
+        string f3 = Path.Combine(recDir, "voice_round_3_20261220_101000.zip");
+        File.WriteAllBytes(f3, new byte[300]);
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+
+        published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Equal(4, published.Count);
+        Assert.Equal("none", published[3].Transition);
+        Assert.Equal(1500L, SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotLatest()!["total_bytes"]!.Value<long>());
+
+        // 4. 清理恢复：transition=recovered
+        File.Delete(f2);
+        File.Delete(f3);
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+
+        published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Equal(5, published.Count);
+        var p4 = published[4];
+        Assert.Equal("recovered", p4.Transition);
+        Assert.Equal(400L, p4.Payload["total_bytes"]!.Value<long>());
+        Assert.False(p4.Payload["exceeded"]!.Value<bool>());
+
+        // 5. Detach 后清除缓存且后续扫描不再推送
+        Assert.True(bridge.Detach());
+        Assert.Null(SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotLatest());
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+        Assert.Equal(5, SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished().Count);
+    }
+
+    [Fact]
+    public void Bridge_AttachAfterInitialScan_ImmediatelyPublishesCachedUsage()
+    {
+        SimulatedHostWithUsageBridge.PluginEndpointRegistry.Clear();
+        string recDir = Path.Combine(_tempDir, "usage_bridge_preexisting");
+        Directory.CreateDirectory(recDir);
+        File.WriteAllBytes(Path.Combine(recDir, "voice_round_1_20261220_100000.zip"), new byte[1500]);
+
+        var cfg = new VoiceConfig
+        {
+            VoiceRecordDir = recDir,
+            VoiceRecordWarnTotalBytes = 1000L,
+            SlDataApiBridgeEnabled = true,
+        };
+        var runtime = new FakeVoiceRuntime(cfg, recDir);
+        // 在 Attach 之前已完成扫描
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+        Assert.NotNull(runtime.UsageService.Latest);
+        Assert.True(runtime.UsageService.Latest!.Exceeded);
+
+        using var bridge = new EchoExpressSlDataApiBridge(
+            runtime,
+            typeof(SimulatedHostWithUsageBridge.PluginEndpointRegistry),
+            version: "1.0.0");
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        var published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Single(published);
+        var first = published[0];
+        Assert.Equal("exceeded", first.Transition);
+        Assert.Equal(1500L, first.Payload["total_bytes"]!.Value<long>());
+    }
+
+    [Fact]
+    public void Bridge_AttachWithoutCachedUsage_PublishesInitialScanOnce()
+    {
+        SimulatedHostWithUsageBridge.PluginEndpointRegistry.Clear();
+        string recDir = Path.Combine(_tempDir, "usage_bridge_attach_scan");
+        Directory.CreateDirectory(recDir);
+
+        var cfg = new VoiceConfig
+        {
+            VoiceRecordDir = recDir,
+            VoiceRecordWarnTotalBytes = 1000L,
+            SlDataApiBridgeEnabled = true,
+        };
+        var runtime = new FakeVoiceRuntime(cfg, recDir);
+        Assert.Null(runtime.UsageService.Latest);
+
+        using var bridge = new EchoExpressSlDataApiBridge(
+            runtime,
+            typeof(SimulatedHostWithUsageBridge.PluginEndpointRegistry),
+            version: "1.0.0");
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        WaitForCondition(
+            () => runtime.UsageService.Latest != null
+                && SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished().Count >= 1,
+            "Attach 后应完成初扫并向 RecordingUsageBridge 发布一次占用状态。");
+
+        var published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Single(published);
+        Assert.Equal("none", published[0].Transition);
+        Assert.Equal(0L, published[0].Payload["total_bytes"]!.Value<long>());
+        Assert.Equal(0, published[0].Payload["file_count"]!.Value<int>());
+
+        string f1 = Path.Combine(recDir, "voice_round_1_20261220_100000.zip");
+        File.WriteAllBytes(f1, new byte[400]);
+        runtime.UsageService.ScanNow(notifyIfChanged: true);
+
+        published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Equal(2, published.Count);
+        Assert.Equal("none", published[1].Transition);
+        Assert.Equal(400L, published[1].Payload["total_bytes"]!.Value<long>());
+        Assert.Equal(1, published[1].Payload["file_count"]!.Value<int>());
+    }
+
+    [Fact]
+    public void Bridge_AttachWhileInitialScanInFlight_DoesNotPublishSameSnapshotTwice()
+    {
+        SimulatedHostWithUsageBridge.PluginEndpointRegistry.Clear();
+        string recDir = Path.Combine(_tempDir, "usage_bridge_inflight_scan");
+        Directory.CreateDirectory(recDir);
+        File.WriteAllBytes(Path.Combine(recDir, "voice_round_1_20261220_100000.zip"), new byte[1500]);
+
+        var cfg = new VoiceConfig
+        {
+            VoiceRecordDir = recDir,
+            VoiceRecordWarnTotalBytes = 1000L,
+            SlDataApiBridgeEnabled = true,
+        };
+        var runtime = new FakeVoiceRuntime(cfg, recDir);
+        runtime.UsageService.ScheduleScan();
+
+        using var bridge = new EchoExpressSlDataApiBridge(
+            runtime,
+            typeof(SimulatedHostWithUsageBridge.PluginEndpointRegistry),
+            version: "1.0.0");
+        Assert.Equal(BridgeMode.AttachedFull, bridge.Attach().Mode);
+
+        WaitForCondition(
+            () => runtime.UsageService.Latest != null
+                && SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished().Count >= 1,
+            "在途初扫完成后应向 RecordingUsageBridge 发布占用状态。");
+
+        // 给可能的重复派发扫描留出完成窗口，确认不会把同一占用状态发布第二次。
+        WaitForCondition(
+            () => !runtime.UsageService.HasPendingOrActiveScan,
+            "初扫结束后扫描队列应回到空闲。");
+
+        var published = SimulatedHostWithUsageBridge.RecordingUsageBridge.SnapshotPublished();
+        Assert.Single(published);
+        Assert.Equal("exceeded", published[0].Transition);
+        Assert.Equal(1500L, published[0].Payload["total_bytes"]!.Value<long>());
+        Assert.True(published[0].Payload["exceeded"]!.Value<bool>());
     }
 }

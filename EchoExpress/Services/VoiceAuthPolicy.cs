@@ -10,7 +10,8 @@ namespace EchoExpress.Services;
 /// <summary>
 /// 语音流独立鉴权策略（不依赖 SLDataAPI.Auth）：
 ///   - 支持 AllowAnonymous=true 匿名放行；
-///   - 默认 AllowAnonymous=false（fail-closed）：通过 Authorization: Bearer / X-DNTOF-Voice-Key / X-SLDataAPI-Key 校验访问令牌；
+///   - 默认 AllowAnonymous=false（fail-closed）：通过 Authorization: Bearer / X-DNTOF-Voice-Key 校验访问令牌；
+///   - 另兼容可选请求头 X-SLDataAPI-Key，便于与同进程其它工具共用令牌，但独立运行并不依赖该头；
 ///   - 常数时间比较防止时序侧信道。
 /// </summary>
 public static class VoiceAuthPolicy
@@ -40,7 +41,11 @@ public static class VoiceAuthPolicy
             {
                 const string prefix = "Bearer ";
                 if (val.Length > prefix.Length && val.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                    bearer = val.Substring(prefix.Length).Trim();
+                {
+                    string candidate = val.Substring(prefix.Length).Trim();
+                    if (candidate.Length > 0)
+                        bearer = candidate;
+                }
             }
             else if (name.Equals("X-DNTOF-Voice-Key", StringComparison.OrdinalIgnoreCase))
             {

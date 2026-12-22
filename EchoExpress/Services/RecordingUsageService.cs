@@ -21,11 +21,19 @@ public sealed class RecordingUsageService
     private Action<RecordingUsageStatus, RecordingUsageTransition>? _onTransition;
     private volatile RecordingUsageStatus? _latest;
     private volatile bool _running;
+    private int _generation;
     private int _workerActive;
     private int _rescanPending;
 
     public RecordingUsageStatus? Latest => _latest;
     public bool IsRunning => _running;
+
+    /// <summary>是否已有扫描在排队或正在后台执行。供桥接在尚无缓存时避免重复派发初扫。</summary>
+    public bool HasPendingOrActiveScan =>
+        Volatile.Read(ref _workerActive) != 0 || Volatile.Read(ref _rescanPending) != 0;
+
+    /// <summary>每次扫描完成后触发（含 None / Exceeded / Recovered），供 SLDataAPI 桥接同步缓存与状态跃迁推送。</summary>
+    public event Action<RecordingUsageStatus, RecordingUsageTransition>? ScanCompleted;
 
     public void Init(
         Func<string> dirProvider,
@@ -41,6 +49,7 @@ public sealed class RecordingUsageService
             _dirProvider = dirProvider;
             _thresholdProvider = thresholdProvider;
             _onTransition = onTransition;
+            _generation++;
             _running = true;
             _latest = null;
             _tracker.Reset();
@@ -55,6 +64,7 @@ public sealed class RecordingUsageService
     {
         lock (_stateLock)
         {
+            _generation++;
             _running = false;
             _latest = null;
             _tracker.Reset();
@@ -117,6 +127,7 @@ public sealed class RecordingUsageService
         Func<string>? dirProvider;
         Func<long>? thresholdProvider;
         Action<RecordingUsageStatus, RecordingUsageTransition>? onTransition;
+        int scanGeneration;
 
         lock (_stateLock)
         {
@@ -125,6 +136,7 @@ public sealed class RecordingUsageService
             dirProvider = _dirProvider;
             thresholdProvider = _thresholdProvider;
             onTransition = _onTransition;
+            scanGeneration = _generation;
         }
 
         string dir = dirProvider?.Invoke() ?? "";
@@ -135,12 +147,14 @@ public sealed class RecordingUsageService
 
         lock (_scanLock)
         {
-            if (!_running)
-                return null;
-
             RecordingUsageMeasurement measurement = RecordingUsagePolicy.ScanDirectory(dir);
-            transition = _tracker.Update(measurement, threshold, out status);
-            _latest = status;
+            lock (_stateLock)
+            {
+                if (!_running || _generation != scanGeneration)
+                    return null;
+                transition = _tracker.Update(measurement, threshold, out status);
+                _latest = status;
+            }
         }
 
         if (transition == RecordingUsageTransition.Exceeded)
@@ -170,7 +184,25 @@ public sealed class RecordingUsageService
                 InvokeCallbackSafe(onTransition, status, transition);
         }
 
+        InvokeScanCompletedSafe(status, notifyIfChanged ? transition : RecordingUsageTransition.None);
+
         return status;
+    }
+
+    private void InvokeScanCompletedSafe(RecordingUsageStatus status, RecordingUsageTransition transition)
+    {
+        Action<RecordingUsageStatus, RecordingUsageTransition>? handlers = ScanCompleted;
+        if (handlers == null)
+            return;
+
+        foreach (Delegate d in handlers.GetInvocationList())
+        {
+            try { ((Action<RecordingUsageStatus, RecordingUsageTransition>)d)(status, transition); }
+            catch (Exception ex)
+            {
+                VoiceLog.Debug($"[EchoExpress] 录音占用扫描完成回调异常（忽略）: {ex.Message}");
+            }
+        }
     }
 
     private static void InvokeCallbackSafe(

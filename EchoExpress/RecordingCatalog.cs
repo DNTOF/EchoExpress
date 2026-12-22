@@ -336,6 +336,8 @@ public sealed class RecordingCatalog
             {
                 foreach (string filePath in Directory.EnumerateFiles(_normalizedDir))
                 {
+                    if (IsSymbolicLinkOrReparsePoint(filePath))
+                        continue;
                     string fileName = Path.GetFileName(filePath);
                     if (!RecordingFiles.IsRecordingFileName(fileName))
                         continue;
@@ -1024,12 +1026,29 @@ public sealed class RecordingCatalog
             string candidate = Path.GetFullPath(Path.Combine(_normalizedDir, fileName));
             if (!IsPathInsideDirectory(_normalizedDir, candidate))
                 return false;
+            if (IsSymbolicLinkOrReparsePoint(candidate))
+                return false;
             fullPath = candidate;
             return true;
         }
         catch
         {
             return false;
+        }
+    }
+
+    private static bool IsSymbolicLinkOrReparsePoint(string path)
+    {
+        try
+        {
+            if (!File.Exists(path) && !Directory.Exists(path))
+                return false;
+            FileAttributes attrs = File.GetAttributes(path);
+            return (attrs & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return true;
         }
     }
 

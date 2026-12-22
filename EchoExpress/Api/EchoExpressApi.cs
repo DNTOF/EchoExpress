@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using EchoExpress.Bridge;
 using EchoExpress.Services;
 
@@ -37,6 +38,7 @@ public sealed class EchoExpressApiHost : IEchoExpressApi
 {
     private readonly IEchoExpressRuntimeProvider _provider;
     private readonly Func<DateTime> _utcNow;
+    private readonly object _recordingStateLock = new object();
 
     public EchoExpressApiHost(IEchoExpressRuntimeProvider provider, Func<DateTime>? utcNow = null)
     {
@@ -104,13 +106,20 @@ public sealed class EchoExpressApiHost : IEchoExpressApi
 
     public void SetRecordingEnabled(bool enabled)
     {
-        bool previous = _provider.IsRecordingEnabled;
-        _provider.SetRecordingEnabled(enabled);
-        if (previous != enabled)
+        bool previous;
+        bool current;
+        lock (_recordingStateLock)
         {
-            PublishRecordingStateChanged(previous, enabled);
+            previous = _provider.IsRecordingEnabled;
+            _provider.SetRecordingEnabled(enabled);
+            current = _provider.IsRecordingEnabled;
+        }
+
+        if (previous != current)
+        {
+            PublishRecordingStateChanged(previous, current);
             if (ReferenceEquals(EchoExpressApi.CurrentHost, this))
-                EchoExpressApi.RaiseStaticRecordingStateChanged(previous, enabled);
+                EchoExpressApi.RaiseStaticRecordingStateChanged(previous, current);
         }
     }
 
@@ -131,14 +140,16 @@ public sealed class EchoExpressApiHost : IEchoExpressApi
 
     public void PublishRecordingRoundStarted(string roundBase, string recordDir)
     {
+        if (string.IsNullOrWhiteSpace(roundBase)) return;
         SafeInvoke(
             RecordingRoundStarted,
-            new RecordingRoundStartedEventArgs(roundBase, recordDir, _utcNow().ToUniversalTime()),
+            new RecordingRoundStartedEventArgs(roundBase, recordDir ?? "", _utcNow().ToUniversalTime()),
             nameof(RecordingRoundStarted));
     }
 
     public void PublishRecordingRoundFinalized(string roundBase, string? zipPath)
     {
+        if (string.IsNullOrWhiteSpace(roundBase)) return;
         SafeInvoke(
             RecordingRoundFinalized,
             new RecordingRoundFinalizedEventArgs(roundBase, zipPath, _utcNow().ToUniversalTime()),
@@ -176,15 +187,15 @@ public sealed class EchoExpressApiHost : IEchoExpressApi
 /// </summary>
 public static class EchoExpressApi
 {
-    private static volatile EchoExpressApiHost? _current;
+    private static EchoExpressApiHost? _current;
 
     /// <summary>当前是否已绑定运行中的 EchoExpress 插件实例。</summary>
-    public static bool IsAvailable => _current != null;
+    public static bool IsAvailable => Volatile.Read(ref _current) != null;
 
     /// <summary>当前公开 API 实例（插件未启用时为 null）。</summary>
-    public static IEchoExpressApi? Current => _current;
+    public static IEchoExpressApi? Current => Volatile.Read(ref _current);
 
-    internal static EchoExpressApiHost? CurrentHost => _current;
+    internal static EchoExpressApiHost? CurrentHost => Volatile.Read(ref _current);
 
     public static event Action<VoicePacketCapturedEventArgs>? VoicePacketCaptured;
     public static event Action<SpeakerActivityChangedEventArgs>? SpeakerActivityChanged;
@@ -193,101 +204,121 @@ public static class EchoExpressApi
     public static event Action<RecordingStateChangedEventArgs>? RecordingStateChanged;
 
     internal static bool HasVoicePacketSubscribers =>
-        VoicePacketCaptured != null || (_current?.HasVoicePacketSubscribers ?? false);
+        VoicePacketCaptured != null || (Volatile.Read(ref _current)?.HasVoicePacketSubscribers ?? false);
 
     public static void Attach(EchoExpressApiHost host)
     {
-        _current = host ?? throw new ArgumentNullException(nameof(host));
+        if (host == null) throw new ArgumentNullException(nameof(host));
+        Interlocked.Exchange(ref _current, host);
     }
 
     public static void Detach(EchoExpressApiHost? expected = null)
     {
-        if (expected == null || ReferenceEquals(_current, expected))
-            _current = null;
+        if (expected == null)
+            Interlocked.Exchange(ref _current, null);
+        else
+            Interlocked.CompareExchange(ref _current, null, expected);
     }
 
-    public static EchoExpressStatusSnapshot? GetStatusSnapshot() => _current?.GetStatusSnapshot();
+    public static EchoExpressStatusSnapshot? GetStatusSnapshot() => Volatile.Read(ref _current)?.GetStatusSnapshot();
 
     public static IReadOnlyList<EchoSpeakerSnapshot> GetActiveSpeakers() =>
-        _current?.GetActiveSpeakers() ?? Array.Empty<EchoSpeakerSnapshot>();
+        Volatile.Read(ref _current)?.GetActiveSpeakers() ?? Array.Empty<EchoSpeakerSnapshot>();
 
-    public static RecordingCatalogResult ListRecordings(int? limit = null) =>
-        _current != null
-            ? _current.ListRecordings(limit)
+    public static RecordingCatalogResult ListRecordings(int? limit = null)
+    {
+        EchoExpressApiHost? host = Volatile.Read(ref _current);
+        return host != null
+            ? host.ListRecordings(limit)
             : RecordingCatalogResult.Fail(503, "EchoExpress 插件尚未启用", "NOT_READY");
+    }
 
     public static RecordingCatalogResult GetRecordingTimeline(
         string recordingId,
         IEnumerable<string>? include = null,
-        IEnumerable<string>? exclude = null) =>
-        _current != null
-            ? _current.GetRecordingTimeline(recordingId, include, exclude)
+        IEnumerable<string>? exclude = null)
+    {
+        EchoExpressApiHost? host = Volatile.Read(ref _current);
+        return host != null
+            ? host.GetRecordingTimeline(recordingId, include, exclude)
             : RecordingCatalogResult.Fail(503, "EchoExpress 插件尚未启用", "NOT_READY");
+    }
 
     public static RecordingFileResolution ResolveRecordingStream(
         string recordingId,
         string? fileKind,
         string? trackId = null,
         IEnumerable<string>? include = null,
-        IEnumerable<string>? exclude = null) =>
-        _current != null
-            ? _current.ResolveRecordingStream(recordingId, fileKind, trackId, include, exclude)
+        IEnumerable<string>? exclude = null)
+    {
+        EchoExpressApiHost? host = Volatile.Read(ref _current);
+        return host != null
+            ? host.ResolveRecordingStream(recordingId, fileKind, trackId, include, exclude)
             : RecordingFileResolution.Fail(503, "NOT_READY", "EchoExpress 插件尚未启用");
+    }
 
     public static RecordingUsageStatus? GetUsageSnapshot(bool forceRescan = false) =>
-        _current?.GetUsageSnapshot(forceRescan);
+        Volatile.Read(ref _current)?.GetUsageSnapshot(forceRescan);
 
     public static void SetRecordingEnabled(bool enabled) =>
-        _current?.SetRecordingEnabled(enabled);
+        Volatile.Read(ref _current)?.SetRecordingEnabled(enabled);
 
     internal static void RaiseVoicePacket(VoicePacketCapturedEventArgs args)
     {
-        _current?.PublishVoicePacket(args);
+        if (args == null) return;
+        Volatile.Read(ref _current)?.PublishVoicePacket(args);
         SafeInvokeStatic(VoicePacketCaptured, args, nameof(VoicePacketCaptured));
     }
 
     internal static void RaiseSpeakerActivityChanged(EchoSpeakerSnapshot speaker, bool isActive)
     {
-        _current?.PublishSpeakerActivityChanged(speaker, isActive);
-        if (SpeakerActivityChanged != null)
+        if (speaker == null) return;
+        Volatile.Read(ref _current)?.PublishSpeakerActivityChanged(speaker, isActive);
+        Action<SpeakerActivityChangedEventArgs>? handler = SpeakerActivityChanged;
+        if (handler != null)
             SafeInvokeStatic(
-                SpeakerActivityChanged,
+                handler,
                 new SpeakerActivityChangedEventArgs(speaker, isActive, DateTime.UtcNow),
                 nameof(SpeakerActivityChanged));
     }
 
     internal static void RaiseRecordingRoundStarted(string roundBase, string recordDir)
     {
-        _current?.PublishRecordingRoundStarted(roundBase, recordDir);
-        if (RecordingRoundStarted != null)
+        if (string.IsNullOrWhiteSpace(roundBase)) return;
+        Volatile.Read(ref _current)?.PublishRecordingRoundStarted(roundBase, recordDir);
+        Action<RecordingRoundStartedEventArgs>? handler = RecordingRoundStarted;
+        if (handler != null)
             SafeInvokeStatic(
-                RecordingRoundStarted,
-                new RecordingRoundStartedEventArgs(roundBase, recordDir, DateTime.UtcNow),
+                handler,
+                new RecordingRoundStartedEventArgs(roundBase, recordDir ?? "", DateTime.UtcNow),
                 nameof(RecordingRoundStarted));
     }
 
     internal static void RaiseRecordingRoundFinalized(string roundBase, string? zipPath)
     {
-        _current?.PublishRecordingRoundFinalized(roundBase, zipPath);
-        if (RecordingRoundFinalized != null)
+        if (string.IsNullOrWhiteSpace(roundBase)) return;
+        Volatile.Read(ref _current)?.PublishRecordingRoundFinalized(roundBase, zipPath);
+        Action<RecordingRoundFinalizedEventArgs>? handler = RecordingRoundFinalized;
+        if (handler != null)
             SafeInvokeStatic(
-                RecordingRoundFinalized,
+                handler,
                 new RecordingRoundFinalizedEventArgs(roundBase, zipPath, DateTime.UtcNow),
                 nameof(RecordingRoundFinalized));
     }
 
     internal static void RaiseStaticRecordingStateChanged(bool previousEnabled, bool currentEnabled)
     {
-        if (RecordingStateChanged != null)
+        Action<RecordingStateChangedEventArgs>? handler = RecordingStateChanged;
+        if (handler != null)
             SafeInvokeStatic(
-                RecordingStateChanged,
+                handler,
                 new RecordingStateChangedEventArgs(previousEnabled, currentEnabled, DateTime.UtcNow),
                 nameof(RecordingStateChanged));
     }
 
     internal static void RaiseRecordingStateChanged(bool previousEnabled, bool currentEnabled)
     {
-        _current?.PublishRecordingStateChanged(previousEnabled, currentEnabled);
+        Volatile.Read(ref _current)?.PublishRecordingStateChanged(previousEnabled, currentEnabled);
         RaiseStaticRecordingStateChanged(previousEnabled, currentEnabled);
     }
 

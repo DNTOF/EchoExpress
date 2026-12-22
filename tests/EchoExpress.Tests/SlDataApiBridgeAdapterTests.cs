@@ -4,6 +4,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using EchoExpress.Bridge;
 using Xunit;
@@ -18,6 +20,10 @@ public sealed class SlDataApiBridgeAdapterTests : IDisposable
         FakeLegacyRegistry.Clear();
         FakeRejectActionsRegistry.Clear();
         FakeFailingRegistry.Clear();
+        FakeBlockingRegistry.Reset();
+        FakeOverloadedRegistry.Clear();
+        FakeBadRouteOnlyRegistry.Clear();
+        FakeBadActionRegistry.Clear();
     }
 
     public void Dispose()
@@ -26,6 +32,10 @@ public sealed class SlDataApiBridgeAdapterTests : IDisposable
         FakeLegacyRegistry.Clear();
         FakeRejectActionsRegistry.Clear();
         FakeFailingRegistry.Clear();
+        FakeBlockingRegistry.Reset();
+        FakeOverloadedRegistry.Clear();
+        FakeBadRouteOnlyRegistry.Clear();
+        FakeBadActionRegistry.Clear();
     }
 
     private sealed class CapturingLogger : IBridgeLogger
@@ -262,7 +272,8 @@ public sealed class SlDataApiBridgeAdapterTests : IDisposable
         Assert.Equal(BridgeMode.Standalone, r2.Mode);
         Assert.False(r2.IsAttached);
         Assert.Empty(logger.Errors);
-        Assert.NotEmpty(logger.Infos);
+        Assert.Empty(logger.Warns);
+        Assert.DoesNotContain(logger.Infos, msg => msg.IndexOf("SLDataAPI", StringComparison.OrdinalIgnoreCase) >= 0);
     }
 
     [Fact]
@@ -483,4 +494,290 @@ public sealed class SlDataApiBridgeAdapterTests : IDisposable
             new BridgeAction { Path = "ping", Description = "Ping action", Handler = _ => "{\"pong\":true}" },
         },
     };
+
+    // ──────────────────── 并发生命周期 / 重载筛选 / 畸形 DTO 回归测试 ────────────────────
+
+    public static class FakeBlockingRegistry
+    {
+        private static readonly object Gate = new object();
+        private static readonly HashSet<string> Registered = new(StringComparer.OrdinalIgnoreCase);
+        public static ManualResetEventSlim EnteredTryRegister = new ManualResetEventSlim(false);
+        public static ManualResetEventSlim AllowContinue = new ManualResetEventSlim(false);
+
+        public static void Reset()
+        {
+            lock (Gate) Registered.Clear();
+            EnteredTryRegister.Reset();
+            AllowContinue.Reset();
+        }
+
+        public static bool Contains(string id)
+        {
+            lock (Gate) return Registered.Contains(id);
+        }
+
+        public static bool TryRegister(
+            string id,
+            string name,
+            string version,
+            IEnumerable<string>? capabilities,
+            Func<string?>? statusCallback,
+            IEnumerable<AdaptedRoute>? routes,
+            out string error)
+        {
+            error = "";
+            lock (Gate) Registered.Add(id);
+            EnteredTryRegister.Set();
+            AllowContinue.Wait(TimeSpan.FromSeconds(5));
+            return true;
+        }
+
+        public static bool TryRegisterActions(string id, IEnumerable<AdaptedAction>? actions, out string error)
+        {
+            error = "";
+            return true;
+        }
+
+        public static bool Unregister(string id)
+        {
+            lock (Gate) return Registered.Remove(id);
+        }
+    }
+
+    public sealed class BrokenRouteNoWritableHandler
+    {
+        public string Path { get; set; } = "";
+        public Action<int>? Handler { get; set; }
+    }
+
+    public sealed class BrokenActionIncompatibleHandler
+    {
+        public string Path { get; set; } = "";
+        public string Description { get; set; } = "";
+        public Func<int, int>? Handler { get; set; }
+    }
+
+    public static class FakeOverloadedRegistry
+    {
+        private static readonly Dictionary<string, FakeRegistrationEntry> Entries = new(StringComparer.OrdinalIgnoreCase);
+
+        public static void Clear() => Entries.Clear();
+        public static FakeRegistrationEntry? Get(string id) => Entries.TryGetValue(id, out var e) ? e : null;
+
+        // 泛型及参数类型不兼容的干扰重载（位于正确重载之前）
+        public static bool TryRegister<T>(
+            string id, string name, string version,
+            IEnumerable<string>? caps, Func<string?>? status, IEnumerable<T>? routes, out string error)
+        {
+            error = "wrong generic overload";
+            return false;
+        }
+
+        public static bool TryRegister(
+            string id, string name, string version,
+            int flags, Action? status, string? rawRoutes, out string error)
+        {
+            error = "wrong parameter types overload";
+            return false;
+        }
+
+        public static bool TryRegister(
+            string id, string name, string version,
+            IEnumerable<string>? caps, Func<string?>? status, IEnumerable<BrokenRouteNoWritableHandler>? routes, out string error)
+        {
+            error = "wrong route dto overload";
+            return false;
+        }
+
+        public static bool TryRegister(
+            string id,
+            string name,
+            string version,
+            IEnumerable<string>? capabilities,
+            Func<string?>? statusCallback,
+            IEnumerable<AdaptedRoute>? routes,
+            out string error)
+        {
+            error = "";
+            Entries[id] = new FakeRegistrationEntry
+            {
+                Id = id,
+                Name = name,
+                Version = version,
+                Capabilities = capabilities?.ToArray() ?? Array.Empty<string>(),
+                StatusCallback = statusCallback,
+                Routes = routes?.ToList() ?? new List<AdaptedRoute>(),
+            };
+            return true;
+        }
+
+        public static bool TryRegisterActions<T>(string id, IEnumerable<T>? actions, out string error)
+        {
+            error = "wrong generic actions overload";
+            return false;
+        }
+
+        public static bool TryRegisterActions(string id, string rawJson, out string error)
+        {
+            error = "wrong string actions overload";
+            return false;
+        }
+
+        public static bool TryRegisterActions(string id, IEnumerable<BrokenActionIncompatibleHandler>? actions, out string error)
+        {
+            error = "wrong action dto overload";
+            return false;
+        }
+
+        public static bool TryRegisterActions(string id, IEnumerable<AdaptedAction>? actions, out string error)
+        {
+            error = "";
+            if (!Entries.TryGetValue(id, out var e))
+            {
+                error = "not registered";
+                return false;
+            }
+            e.Actions = actions?.ToList() ?? new List<AdaptedAction>();
+            return true;
+        }
+
+        public static bool Unregister(string id) => Entries.Remove(id);
+    }
+
+    public static class FakeBadRouteOnlyRegistry
+    {
+        public static int RegisterCalls { get; private set; }
+        public static void Clear() => RegisterCalls = 0;
+
+        public static bool TryRegister(
+            string id, string name, string version,
+            IEnumerable<string>? caps, Func<string?>? status,
+            IEnumerable<BrokenRouteNoWritableHandler>? routes, out string error)
+        {
+            RegisterCalls++;
+            error = "";
+            return true;
+        }
+
+        public static bool Unregister(string id) => true;
+    }
+
+    public static class FakeBadActionRegistry
+    {
+        private static readonly Dictionary<string, FakeRegistrationEntry> Entries = new(StringComparer.OrdinalIgnoreCase);
+        public static int ActionRegisterCalls { get; private set; }
+
+        public static void Clear()
+        {
+            Entries.Clear();
+            ActionRegisterCalls = 0;
+        }
+
+        public static FakeRegistrationEntry? Get(string id) => Entries.TryGetValue(id, out var e) ? e : null;
+
+        public static bool TryRegister(
+            string id, string name, string version,
+            IEnumerable<string>? capabilities, Func<string?>? statusCallback,
+            IEnumerable<AdaptedRoute>? routes, out string error)
+        {
+            error = "";
+            Entries[id] = new FakeRegistrationEntry
+            {
+                Id = id,
+                Name = name,
+                Version = version,
+                Capabilities = capabilities?.ToArray() ?? Array.Empty<string>(),
+                StatusCallback = statusCallback,
+                Routes = routes?.ToList() ?? new List<AdaptedRoute>(),
+            };
+            return true;
+        }
+
+        public static bool TryRegisterActions(string id, IEnumerable<BrokenActionIncompatibleHandler>? actions, out string error)
+        {
+            ActionRegisterCalls++;
+            error = "";
+            return true;
+        }
+
+        public static bool Unregister(string id) => Entries.Remove(id);
+    }
+
+    [Fact]
+    public void TryAttach_ConcurrentDispose_UnregistersCleanlyAndPreventsReattach()
+    {
+        var logger = new CapturingLogger();
+        var adapter = new SlDataApiBridgeAdapter(typeof(FakeBlockingRegistry), logger);
+
+        BridgeAttachResult? attachResult = null;
+        var attachThread = new Thread(() => attachResult = adapter.TryAttach(BuildSampleRegistration("dntof.race")))
+        { IsBackground = true };
+        attachThread.Start();
+        Assert.True(FakeBlockingRegistry.EnteredTryRegister.Wait(TimeSpan.FromSeconds(3)));
+
+        var disposeThread = new Thread(() => adapter.Dispose()) { IsBackground = true };
+        disposeThread.Start();
+        Thread.Sleep(50);
+        FakeBlockingRegistry.AllowContinue.Set();
+
+        Assert.True(attachThread.Join(TimeSpan.FromSeconds(5)));
+        Assert.True(disposeThread.Join(TimeSpan.FromSeconds(5)));
+        Assert.NotNull(attachResult);
+
+        Assert.False(adapter.IsAttached);
+        Assert.Equal(BridgeMode.Standalone, adapter.Mode);
+        Assert.Null(adapter.RegisteredId);
+        Assert.False(FakeBlockingRegistry.Contains("dntof.race"));
+
+        // Disposed adapter refuses subsequent TryAttach
+        BridgeAttachResult afterDispose = adapter.TryAttach(BuildSampleRegistration("dntof.race2"));
+        Assert.Equal(BridgeMode.Failed, afterDispose.Mode);
+        Assert.False(adapter.IsAttached);
+        Assert.False(FakeBlockingRegistry.Contains("dntof.race2"));
+    }
+
+    [Fact]
+    public void TryAttach_WithIncompatibleOverloads_PicksTypeCompatibleMethod()
+    {
+        var logger = new CapturingLogger();
+        using var adapter = new SlDataApiBridgeAdapter(typeof(FakeOverloadedRegistry), logger);
+
+        BridgeAttachResult res = adapter.TryAttach(BuildSampleRegistration("dntof.overload"));
+        Assert.Equal(BridgeMode.AttachedFull, res.Mode);
+
+        FakeRegistrationEntry? entry = FakeOverloadedRegistry.Get("dntof.overload");
+        Assert.NotNull(entry);
+        AdaptedRoute route = Assert.Single(entry!.Routes);
+        Assert.NotNull(route.Handler);
+        Assert.Equal("{\"ok\":true}", route.Handler!.Invoke(new AdaptedRouteRequest { PluginId = "dntof.overload", Path = "status" }));
+
+        AdaptedAction action = Assert.Single(entry.Actions);
+        Assert.NotNull(action.Handler);
+        Assert.Equal("{\"pong\":true}", action.Handler!.Invoke(new AdaptedActionRequest { PluginId = "dntof.overload", Path = "ping" }));
+    }
+
+    [Fact]
+    public void TryAttach_WhenHostRouteHandlerIncompatible_FailsWithoutCreatingNullHandlerRoutes()
+    {
+        var logger = new CapturingLogger();
+        using var adapter = new SlDataApiBridgeAdapter(typeof(FakeBadRouteOnlyRegistry), logger);
+
+        BridgeAttachResult res = adapter.TryAttach(BuildSampleRegistration("dntof.badroute"));
+        Assert.Equal(BridgeMode.Failed, res.Mode);
+        Assert.False(adapter.IsAttached);
+        Assert.Equal(0, FakeBadRouteOnlyRegistry.RegisterCalls);
+    }
+
+    [Fact]
+    public void TryAttach_WhenHostActionHandlerIncompatible_DegradesToReadOnlyWithoutNullHandlerActions()
+    {
+        var logger = new CapturingLogger();
+        using var adapter = new SlDataApiBridgeAdapter(typeof(FakeBadActionRegistry), logger);
+
+        BridgeAttachResult res = adapter.TryAttach(BuildSampleRegistration("dntof.badaction"));
+        Assert.Equal(BridgeMode.AttachedReadOnly, res.Mode);
+        Assert.True(adapter.IsAttached);
+        Assert.Equal(0, FakeBadActionRegistry.ActionRegisterCalls);
+        Assert.NotNull(FakeBadActionRegistry.Get("dntof.badaction"));
+    }
 }

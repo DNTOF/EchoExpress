@@ -34,7 +34,7 @@ public sealed class VoiceConfig
     /// <summary>是否允许匿名连接语音流/状态口（默认 false，安全闭环；非匿名模式下需配置 AccessToken）。</summary>
     public bool AllowAnonymous { get; set; } = false;
 
-    /// <summary>独立运行模式下的访问密钥（通过 Authorization: Bearer 或 X-DNTOF-Voice-Key / X-SLDataAPI-Key 传递）。</summary>
+    /// <summary>独立运行模式下的访问密钥（通过 Authorization: Bearer 或 X-DNTOF-Voice-Key 传递；亦兼容可选的 X-SLDataAPI-Key）。</summary>
     public string AccessToken { get; set; } = "";
 
     /// <summary>可选的多访问密钥列表（任一非空项匹配即放行）。</summary>

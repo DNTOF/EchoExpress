@@ -44,6 +44,9 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
     private readonly IVoiceBridgeRuntime _runtime;
     private readonly string _version;
     private readonly SlDataApiBridgeAdapter _adapter;
+    private readonly object _usageLock = new object();
+    private bool _usageSubscribed;
+    private RecordingUsageStatus? _lastPublishedUsage;
 
     public BridgeMode Mode => _adapter.Mode;
     public bool IsAttached => _adapter.IsAttached;
@@ -73,7 +76,12 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
     public BridgeAttachResult Attach()
     {
         if (!_runtime.Config.SlDataApiBridgeEnabled)
+        {
+            UnsubscribeUsageEvents();
+            if (_adapter.IsAttached)
+                _adapter.Detach();
             return BridgeAttachResult.Standalone();
+        }
 
         var registration = new BridgeRegistration
         {
@@ -123,12 +131,111 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
             },
         };
 
-        return _adapter.TryAttach(registration);
+        BridgeAttachResult result = _adapter.TryAttach(registration);
+        if (result.Mode == BridgeMode.AttachedFull || result.Mode == BridgeMode.AttachedReadOnly)
+        {
+            SubscribeUsageEvents();
+            PublishCurrentUsageOrScheduleScan();
+        }
+        else
+        {
+            UnsubscribeUsageEvents();
+        }
+        return result;
     }
 
-    public bool Detach() => _adapter.Detach();
+    public bool Detach()
+    {
+        UnsubscribeUsageEvents();
+        return _adapter.Detach();
+    }
 
-    public void Dispose() => _adapter.Dispose();
+    public void Dispose()
+    {
+        UnsubscribeUsageEvents();
+        _adapter.Dispose();
+    }
+
+    private void SubscribeUsageEvents()
+    {
+        lock (_usageLock)
+        {
+            if (_usageSubscribed)
+                return;
+            _runtime.UsageService.ScanCompleted += OnUsageScanCompleted;
+            _usageSubscribed = true;
+        }
+    }
+
+    private void UnsubscribeUsageEvents()
+    {
+        lock (_usageLock)
+        {
+            if (!_usageSubscribed)
+                return;
+            _runtime.UsageService.ScanCompleted -= OnUsageScanCompleted;
+            _usageSubscribed = false;
+            _lastPublishedUsage = null;
+        }
+    }
+
+    private void PublishCurrentUsageOrScheduleScan()
+    {
+        if (TryPublishCachedUsage())
+            return;
+
+        if (!_runtime.UsageService.IsRunning)
+            return;
+
+        // 尚无缓存时：若初扫已在排队/执行，订阅后的 ScanCompleted 会发布一次；否则再派发扫描。
+        if (_runtime.UsageService.HasPendingOrActiveScan)
+        {
+            TryPublishCachedUsage();
+            return;
+        }
+
+        _runtime.UsageService.ScheduleScan();
+        // 扫描若已同步完成，补发缓存；与 ScanCompleted 交叉时由快照去重保证只发布一次。
+        TryPublishCachedUsage();
+    }
+
+    private bool TryPublishCachedUsage()
+    {
+        RecordingUsageStatus? current = _runtime.UsageService.Latest;
+        if (current == null)
+            return false;
+
+        PublishUsageToHost(
+            current,
+            current.Exceeded ? RecordingUsageTransition.Exceeded : RecordingUsageTransition.None);
+        return true;
+    }
+
+    private void OnUsageScanCompleted(RecordingUsageStatus status, RecordingUsageTransition transition)
+    {
+        PublishUsageToHost(status, transition);
+    }
+
+    private void PublishUsageToHost(RecordingUsageStatus status, RecordingUsageTransition transition)
+    {
+        string transitionName = transition switch
+        {
+            RecordingUsageTransition.Exceeded => "exceeded",
+            RecordingUsageTransition.Recovered => "recovered",
+            _ => "none",
+        };
+
+        lock (_usageLock)
+        {
+            if (!_usageSubscribed)
+                return;
+            // 同一扫描快照只向宿主发布一次，避免 Attach 缓存补发与 ScanCompleted 交叉重复推送。
+            if (ReferenceEquals(_lastPublishedUsage, status))
+                return;
+            _lastPublishedUsage = status;
+            _adapter.PublishRecordingUsage(status.ToWsEventPayload().ToString(Formatting.None), transitionName);
+        }
+    }
 
     public string BuildStatusJson()
     {
@@ -292,13 +399,47 @@ public sealed class EchoExpressSlDataApiBridge : IDisposable
             int eq = pair.IndexOf('=');
             if (eq <= 0)
                 continue;
-            string k = Uri.UnescapeDataString(pair.Substring(0, eq)).Trim();
-            if (!k.Equals(key, StringComparison.OrdinalIgnoreCase))
+            string? k = TrySafeUnescapeQueryPart(pair.Substring(0, eq));
+            if (k == null || !k.Equals(key, StringComparison.OrdinalIgnoreCase))
                 continue;
-            string v = Uri.UnescapeDataString(pair.Substring(eq + 1)).Trim();
-            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            string? v = TrySafeUnescapeQueryPart(pair.Substring(eq + 1));
+            if (v != null && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
                 return parsed;
         }
         return null;
     }
+
+    private static string? TrySafeUnescapeQueryPart(string raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            return "";
+
+        for (int i = 0; i < raw.Length; i++)
+        {
+            if (raw[i] == '%')
+            {
+                if (i + 2 >= raw.Length || !IsHexDigit(raw[i + 1]) || !IsHexDigit(raw[i + 2]))
+                    return null;
+                i += 2;
+            }
+        }
+
+        try
+        {
+            return Uri.UnescapeDataString(raw.Replace('+', ' ')).Trim();
+        }
+        catch (UriFormatException)
+        {
+            return null;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsHexDigit(char c) =>
+        (c >= '0' && c <= '9') ||
+        (c >= 'a' && c <= 'f') ||
+        (c >= 'A' && c <= 'F');
 }

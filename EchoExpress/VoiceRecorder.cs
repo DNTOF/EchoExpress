@@ -59,10 +59,13 @@ public static class VoiceRecorder
 
     private static StringBuilder? _timeline;
     private static SpeakerTimelineBuilder? _speakerTimeline;
-    private static Task? _finalizeTask;
+    private static readonly object StateLock = new object();
+    private static readonly object FinalizeTaskLock = new object();
+    private static Task _finalizeTask = Task.CompletedTask;
 
     public static Action<string>? OnZipFinalized;
     public static Action<string>? OnRoundFinalized;
+    public static Action<string, string?>? OnRoundFinalizedWithZip;
 
     private static readonly Dictionary<uint, (double StartTime, long StartSample)> OpenBursts = new();
     private static readonly Dictionary<uint, double> LastPacket = new();
@@ -106,15 +109,20 @@ public static class VoiceRecorder
 
     public static void Configure(bool enabled, int maxRounds, string? dir)
     {
-        _enabled = enabled;
-        _maxRounds = maxRounds;
-        _dir = string.IsNullOrWhiteSpace(dir)
+        string resolvedDir = string.IsNullOrWhiteSpace(dir)
             ? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "SCP Secret Laboratory",
                 "EchoExpress",
                 "VoiceRecords")
             : dir!.Trim();
+
+        lock (StateLock)
+        {
+            _enabled = enabled;
+            _maxRounds = maxRounds;
+            _dir = resolvedDir;
+        }
     }
 
     /// <summary>运行时切换录音开关（关闭时安全收尾当前回合；开启时将在下回合生效或在回合进行中由调用方决定）。</summary>
@@ -132,61 +140,184 @@ public static class VoiceRecorder
 
         EndRound();
 
-        try { Directory.CreateDirectory(_dir); }
+        string roundDir;
+        lock (StateLock)
+            roundDir = _dir;
+
+        try { Directory.CreateDirectory(roundDir); }
         catch (Exception ex)
         {
-            VoiceLog.Error($"[EchoExpress] 无法创建录音目录 {_dir}: {ex.Message}，本局录音已跳过");
+            VoiceLog.Error($"[EchoExpress] 无法创建录音目录 {roundDir}: {ex.Message}，本局录音已跳过");
             return;
         }
 
-        _roundNumber++;
-        _roundStart = DateTime.Now;
-        _roundStartTime = Now;
-        _baseName = $"voice_round_{_roundNumber}_{_roundStart:yyyyMMdd_HHmmss}";
+        string roundBase;
+        Thread? writerToStart = null;
+        lock (StateLock)
+        {
+            if (!_enabled) return;
+
+            _roundNumber++;
+            _roundStart = DateTime.Now;
+            _roundStartTime = Now;
+            _baseName = $"voice_round_{_roundNumber}_{_roundStart:yyyyMMdd_HHmmss}";
+            roundBase = _baseName;
+            roundDir = _dir;
+
+            try
+            {
+                _timeline = new StringBuilder();
+                _speakerTimeline = new SpeakerTimelineBuilder();
+                AppendTimelineHeader();
+                AppendTimeline("回合开始");
+                _queue = new BlockingCollection<object>(MaxQueuedFrames);
+                _droppedFrames = 0;
+                _cumulativeSamples = 0;
+                TrackSamples.Clear();
+                PendingTracks.Clear();
+                TrackMeta.Clear();
+
+                var result = new WriterResult();
+                _writerResult = result;
+                var queue = _queue;
+                writerToStart = new Thread(() => WriterLoop(queue, result, roundDir, roundBase))
+                {
+                    IsBackground = true,
+                    Name = "EchoExpress-VoiceRecorder",
+                };
+                _writer = writerToStart;
+                Volatile.Write(ref _currentRoundBase, roundBase);
+            }
+            catch (Exception ex)
+            {
+                VoiceLog.Error($"[EchoExpress] 录音初始化失败，本局录音已跳过: {ex.Message}");
+                Volatile.Write(ref _currentRoundBase, "");
+                try { _queue?.Dispose(); } catch { }
+                _queue = null;
+                _writer = null;
+                _writerResult = null;
+                _timeline = null;
+                _speakerTimeline = null;
+                return;
+            }
+        }
 
         try
         {
-            _timeline = new StringBuilder();
-            _speakerTimeline = new SpeakerTimelineBuilder();
-            AppendTimelineHeader();
-            AppendTimeline("回合开始");
-            _queue = new BlockingCollection<object>(MaxQueuedFrames);
-            _droppedFrames = 0;
-            _cumulativeSamples = 0;
-            TrackSamples.Clear();
-            PendingTracks.Clear();
-            TrackMeta.Clear();
-
-            var result = new WriterResult();
-            _writerResult = result;
-            string roundDir = _dir;
-            string roundBase = _baseName;
-            var queue = _queue;
-            _writer = new Thread(() => WriterLoop(queue, result, roundDir, roundBase))
-            {
-                IsBackground = true,
-                Name = "EchoExpress-VoiceRecorder",
-            };
-            Volatile.Write(ref _currentRoundBase, roundBase);
-            _writer.Start();
-            EchoExpressApi.RaiseRecordingRoundStarted(roundBase, roundDir);
-            VoiceLog.Info($"[EchoExpress] 本局语音录音开始: {_baseName}（目录: {_dir}，按玩家分轨）");
+            writerToStart.Start();
         }
         catch (Exception ex)
         {
-            VoiceLog.Error($"[EchoExpress] 录音初始化失败，本局录音已跳过: {ex.Message}");
-            Volatile.Write(ref _currentRoundBase, "");
-            _queue = null;
-            _writer = null;
-            _writerResult = null;
-            _timeline = null;
-            _speakerTimeline = null;
+            VoiceLog.Error($"[EchoExpress] 录音写盘线程启动失败，本局录音已跳过: {ex.Message}");
+            lock (StateLock)
+            {
+                Volatile.Write(ref _currentRoundBase, "");
+                try { _queue?.Dispose(); } catch { }
+                _queue = null;
+                _writer = null;
+                _writerResult = null;
+                _timeline = null;
+                _speakerTimeline = null;
+            }
+            return;
         }
+
+        EchoExpressApi.RaiseRecordingRoundStarted(roundBase, roundDir);
+        VoiceLog.Info($"[EchoExpress] 本局语音录音开始: {roundBase}（目录: {roundDir}，按玩家分轨）");
     }
 
     public static void EndRound(bool waitFinalize = false)
     {
-        if (_queue == null && _timeline == null)
+        BlockingCollection<object>? queue;
+        Thread? writer;
+        WriterResult? writerResult;
+        StringBuilder? timeline;
+        Dictionary<string, TrackSpeakerInfo>? trackMetaSnapshot = null;
+        SpeakerTimelineBuilder? speakerTimeline = null;
+        string roundDir;
+        string baseName;
+        int roundNumber;
+        DateTime roundStart;
+        double roundStartTime;
+        int maxRounds;
+        long durationMs = 0;
+
+        lock (StateLock)
+        {
+            if (_queue == null && _timeline == null)
+            {
+                queue = null;
+                writer = null;
+                writerResult = null;
+                timeline = null;
+                roundDir = "";
+                baseName = "";
+                roundNumber = 0;
+                roundStart = default;
+                roundStartTime = 0.0;
+                maxRounds = 0;
+            }
+            else
+            {
+                roundDir = _dir;
+                baseName = _baseName;
+                roundNumber = _roundNumber;
+                roundStart = _roundStart;
+                roundStartTime = _roundStartTime;
+                maxRounds = _maxRounds;
+                queue = _queue;
+                writer = _writer;
+                writerResult = _writerResult;
+                timeline = _timeline;
+                speakerTimeline = _speakerTimeline;
+
+                try
+                {
+                    double endNow = Now;
+                    double endNowMs = Math.Max(0.0, (endNow - _roundStartTime) * 1000.0);
+                    durationMs = (long)Math.Round(endNowMs, MidpointRounding.AwayFromZero);
+
+                    foreach (uint netId in new List<uint>(OpenBursts.Keys))
+                        CloseBurst(netId, endNow);
+                    _speakerTimeline?.CloseAll(endNowMs);
+
+                    long roundEndSample = _cumulativeSamples;
+                    AppendTimeline("回合结束",
+                        $"内容时长={roundEndSample / (double)SampleRate:F3}s 丢帧={Interlocked.Read(ref _droppedFrames)} 终点采样={roundEndSample}");
+
+                    trackMetaSnapshot = new Dictionary<string, TrackSpeakerInfo>(TrackMeta.Count, StringComparer.Ordinal);
+                    foreach (var kv in TrackMeta)
+                    {
+                        trackMetaSnapshot[kv.Key] = new TrackSpeakerInfo
+                        {
+                            PlayerId = kv.Value.PlayerId,
+                            UserId = kv.Value.UserId,
+                            Nickname = kv.Value.Nickname,
+                        };
+                    }
+                }
+                catch (Exception ex)
+                {
+                    VoiceLog.Error($"[EchoExpress] 录音收尾状态快照异常（{baseName}）: {ex.Message}");
+                }
+                finally
+                {
+                    OpenBursts.Clear();
+                    LastPacket.Clear();
+                    BurstMeta.Clear();
+                    TrackSamples.Clear();
+                    PendingTracks.Clear();
+                    TrackMeta.Clear();
+                    _queue = null;
+                    _writer = null;
+                    _writerResult = null;
+                    _timeline = null;
+                    _speakerTimeline = null;
+                }
+            }
+        }
+
+        if (queue == null && timeline == null)
         {
             if (waitFinalize)
                 WaitPendingFinalize();
@@ -194,93 +325,88 @@ public static class VoiceRecorder
         }
 
         List<PlayerTrack>? tracks = null;
-        Dictionary<string, TrackSpeakerInfo>? trackMetaSnapshot = null;
-        SpeakerTimelineBuilder? speakerTimeline = null;
-        string roundDir = _dir;
-        string baseName = _baseName;
-        int roundNumber = _roundNumber;
-        DateTime roundStart = _roundStart;
-        int maxRounds = _maxRounds;
         string? timelineText = null;
-        long durationMs = 0;
-
         try
         {
-            double endNow = Now;
-            double endNowMs = Math.Max(0.0, (endNow - _roundStartTime) * 1000.0);
-            durationMs = (long)Math.Round(endNowMs, MidpointRounding.AwayFromZero);
-
-            foreach (uint netId in new List<uint>(OpenBursts.Keys))
-                CloseBurst(netId, endNow);
-            _speakerTimeline?.CloseAll(endNowMs);
-
-            long roundEndSample = _cumulativeSamples;
-            AppendTimeline("回合结束",
-                $"内容时长={roundEndSample / (double)SampleRate:F3}s 丢帧={_droppedFrames} 终点采样={roundEndSample}");
-
-            _queue?.CompleteAdding();
-            bool joined = _writer?.Join(waitFinalize ? 15000 : 3000) ?? true;
+            queue?.CompleteAdding();
+            bool joined = writer?.Join(waitFinalize ? 15000 : 3000) ?? true;
             if (!joined)
             {
                 Interlocked.CompareExchange(ref _currentRoundBase, "", baseName);
                 VoiceLog.Error(
-                    $"[EchoExpress] 录音写盘线程未及时退出，本局 {_baseName} 不定稿（散件保留在录音目录）");
+                    $"[EchoExpress] 录音写盘线程未及时退出，本局 {baseName} 不定稿（散件保留在录音目录）");
                 return;
             }
 
-            tracks = _writerResult?.Tracks ?? new List<PlayerTrack>();
-            foreach (var t in tracks)
-                AppendTimeline("音轨归档",
-                    $"{t.TrackId}\t{Path.GetFileName(t.FilePath)}\t样本数={t.SamplesWritten}");
-            timelineText = _timeline?.ToString();
+            try { queue?.Dispose(); } catch { }
 
-            trackMetaSnapshot = new Dictionary<string, TrackSpeakerInfo>(TrackMeta.Count, StringComparer.Ordinal);
-            foreach (var kv in TrackMeta)
-            {
-                trackMetaSnapshot[kv.Key] = new TrackSpeakerInfo
-                {
-                    PlayerId = kv.Value.PlayerId,
-                    UserId = kv.Value.UserId,
-                    Nickname = kv.Value.Nickname,
-                };
-            }
-            speakerTimeline = _speakerTimeline;
+            tracks = writerResult?.Tracks ?? new List<PlayerTrack>();
+            foreach (var t in tracks)
+                AppendTimelineTo(timeline, roundStartTime, "音轨归档",
+                    $"{t.TrackId}\t{Path.GetFileName(t.FilePath)}\t样本数={t.SamplesWritten}");
+            timelineText = timeline?.ToString();
         }
         catch (Exception ex)
         {
-            VoiceLog.Error($"[EchoExpress] 录音收尾异常（{_baseName}）: {ex.Message}");
-        }
-        finally
-        {
-            OpenBursts.Clear();
-            LastPacket.Clear();
-            BurstMeta.Clear();
-            TrackSamples.Clear();
-            PendingTracks.Clear();
-            TrackMeta.Clear();
-            _queue = null;
-            _writer = null;
-            _writerResult = null;
-            _timeline = null;
-            _speakerTimeline = null;
+            VoiceLog.Error($"[EchoExpress] 录音收尾异常（{baseName}）: {ex.Message}");
         }
 
         if (waitFinalize)
         {
-            FinalizeRound(tracks, trackMetaSnapshot, speakerTimeline, roundDir, baseName, roundNumber, roundStart, timelineText, durationMs, maxRounds);
+            WaitPendingFinalize();
+            ExecuteFinalizeSafe(tracks, trackMetaSnapshot, speakerTimeline, roundDir, baseName, roundNumber, roundStart, timelineText, durationMs, maxRounds);
         }
         else
         {
-            var task = Task.Run(() =>
-                FinalizeRound(tracks, trackMetaSnapshot, speakerTimeline, roundDir, baseName, roundNumber, roundStart, timelineText, durationMs, maxRounds));
-            _finalizeTask = task;
+            lock (FinalizeTaskLock)
+            {
+                Task previous = _finalizeTask;
+                _finalizeTask = previous.ContinueWith(
+                    _ => ExecuteFinalizeSafe(tracks, trackMetaSnapshot, speakerTimeline, roundDir, baseName, roundNumber, roundStart, timelineText, durationMs, maxRounds),
+                    CancellationToken.None,
+                    TaskContinuationOptions.None,
+                    TaskScheduler.Default);
+            }
         }
     }
 
     private static void WaitPendingFinalize()
     {
-        try { _finalizeTask?.Wait(10000); }
-        catch { }
+        Task pending;
+        lock (FinalizeTaskLock)
+            pending = _finalizeTask;
+
+        try
+        {
+            if (!pending.Wait(10000))
+                VoiceLog.Warn("[EchoExpress] 等待后台录音定稿任务超时（10s），继续后续清理流程。");
+        }
+        catch (Exception ex)
+        {
+            VoiceLog.Warn($"[EchoExpress] 等待后台录音定稿任务时捕获异常: {ex.Message}");
+        }
+    }
+
+    private static void ExecuteFinalizeSafe(
+        List<PlayerTrack>? tracks,
+        Dictionary<string, TrackSpeakerInfo>? trackMetaSnapshot,
+        SpeakerTimelineBuilder? speakerTimeline,
+        string roundDir,
+        string baseName,
+        int roundNumber,
+        DateTime roundStart,
+        string? timelineText,
+        long durationMs,
+        int maxRounds)
+    {
+        try
+        {
+            FinalizeRound(tracks, trackMetaSnapshot, speakerTimeline, roundDir, baseName, roundNumber, roundStart, timelineText, durationMs, maxRounds);
+        }
+        catch (Exception ex)
+        {
+            VoiceLog.Error($"[EchoExpress] 后台录音定稿任务发生未预期异常（{baseName}）: {ex.Message}");
+        }
     }
 
     private static void FinalizeRound(
@@ -350,6 +476,7 @@ public static class VoiceRecorder
             var filesToZipAndDelete = new List<string>();
             if (File.Exists(timelinePath)) filesToZipAndDelete.Add(timelinePath);
 
+            string? finalizedZipPath = null;
             if (filesToZipAndDelete.Count > 0 || filesToZipAndKeep.Count > 0)
             {
                 string zipPath = Path.Combine(roundDir, RecordingFiles.ZipFileName(baseName));
@@ -364,6 +491,7 @@ public static class VoiceRecorder
                 }
                 if (File.Exists(zipPath)) File.Delete(zipPath);
                 File.Move(zipTmpPath, zipPath);
+                finalizedZipPath = zipPath;
                 foreach (string f in filesToZipAndDelete)
                 {
                     try { File.Delete(f); } catch { }
@@ -378,10 +506,15 @@ public static class VoiceRecorder
 
             CleanupOldRounds(roundDir, maxRounds);
             VoiceLog.Info($"[EchoExpress] 本局录音已打包: {RecordingFiles.ZipFileName(baseName)}（{existingTrackFiles.Count} 条玩家音轨）");
-            try { OnRoundFinalized?.Invoke(roundDir); }
+            try { OnRoundFinalized?.Invoke(baseName); }
             catch (Exception finalizedEx)
             {
                 VoiceLog.Warn($"[EchoExpress] 录音定稿收尾回调失败（忽略）: {finalizedEx.Message}");
+            }
+            try { OnRoundFinalizedWithZip?.Invoke(baseName, finalizedZipPath); }
+            catch (Exception finalizedDetailEx)
+            {
+                VoiceLog.Warn($"[EchoExpress] 录音定稿详情回调失败（忽略）: {finalizedDetailEx.Message}");
             }
         }
         catch (Exception ex)
@@ -398,97 +531,105 @@ public static class VoiceRecorder
         string nickname, string userId, string role, byte channel,
         int playerId = 0, Player? player = null)
     {
-        if (_queue == null || sampleCount <= 0) return;
+        if (pcm == null || sampleCount <= 0) return;
 
-        nickname = CleanField(nickname);
-        userId = CleanField(userId);
-        role = CleanField(role);
-
-        string trackId = RecordingFiles.FormatTrackId(playerId, netId);
-        string trackFileName = RecordingFiles.TrackFileName(_baseName, trackId);
-
-        double now = Now;
-        double wallSec = Math.Max(0.0, now - _roundStartTime);
-
-        if (PendingTracks.Add(trackId))
+        lock (StateLock)
         {
-            if (!_queue.TryAdd(new VoiceOpenTrack { TrackId = trackId }))
+            if (_queue == null) return;
+
+            nickname = CleanField(nickname);
+            userId = CleanField(userId);
+            role = CleanField(role);
+
+            string trackId = RecordingFiles.FormatTrackId(playerId, netId);
+            string trackFileName = RecordingFiles.TrackFileName(_baseName, trackId);
+
+            double now = Now;
+            double wallSec = Math.Max(0.0, now - _roundStartTime);
+
+            if (PendingTracks.Add(trackId))
             {
-                PendingTracks.Remove(trackId);
+                if (!_queue.TryAdd(new VoiceOpenTrack { TrackId = trackId }))
+                {
+                    PendingTracks.Remove(trackId);
+                    Interlocked.Increment(ref _droppedFrames);
+                    WarnDropRateLimited(now);
+                    return;
+                }
+                AppendTimeline("音轨开始", $"{trackId}\t{trackFileName}");
+            }
+
+            long startSample = TrackSamples.TryGetValue(trackId, out long cur) ? cur : 0L;
+
+            if (!_queue.TryAdd(new VoiceFrame { Data = pcm, Count = sampleCount, TrackId = trackId }))
+            {
                 Interlocked.Increment(ref _droppedFrames);
                 WarnDropRateLimited(now);
                 return;
             }
-            AppendTimeline("音轨开始", $"{trackId}\t{trackFileName}");
-        }
 
-        long startSample = TrackSamples.TryGetValue(trackId, out long cur) ? cur : 0L;
+            TrackSamples[trackId] = startSample + sampleCount;
+            _cumulativeSamples += sampleCount;
 
-        if (!_queue.TryAdd(new VoiceFrame { Data = pcm, Count = sampleCount, TrackId = trackId }))
-        {
-            Interlocked.Increment(ref _droppedFrames);
-            WarnDropRateLimited(now);
-            return;
-        }
-
-        TrackSamples[trackId] = startSample + sampleCount;
-        _cumulativeSamples += sampleCount;
-
-        if (!TrackMeta.TryGetValue(trackId, out TrackSpeakerInfo? info))
-        {
-            info = new TrackSpeakerInfo
+            if (!TrackMeta.TryGetValue(trackId, out TrackSpeakerInfo? info))
             {
-                PlayerId = playerId,
-                UserId = userId,
-                Nickname = nickname,
-            };
-            TrackMeta[trackId] = info;
-        }
-        else
-        {
-            if (playerId > 0) info.PlayerId = playerId;
-            if (userId.Length > 0) info.UserId = userId;
-            if (nickname.Length > 0) info.Nickname = nickname;
-        }
+                info = new TrackSpeakerInfo
+                {
+                    PlayerId = playerId,
+                    UserId = userId,
+                    Nickname = nickname,
+                };
+                TrackMeta[trackId] = info;
+            }
+            else
+            {
+                if (playerId > 0) info.PlayerId = playerId;
+                if (userId.Length > 0) info.UserId = userId;
+                if (nickname.Length > 0) info.Nickname = nickname;
+            }
 
-        bool continuing = LastPacket.TryGetValue(netId, out double lastPkt) &&
-                          now - lastPkt <= BurstGapSeconds;
-        if (!continuing)
-        {
-            CloseBurst(netId, now);
-            OpenBursts[netId] = (now, startSample);
-            AppendTimeline("说话开始",
-                $"{nickname}\t{userId}\t{role}\t{channel}\t{netId}\t{trackFileName}\t文件采样号={startSample}");
-        }
-        LastPacket[netId] = now;
-        BurstMeta[netId] = (nickname, userId, role, channel, trackId);
+            bool continuing = LastPacket.TryGetValue(netId, out double lastPkt) &&
+                              now - lastPkt <= BurstGapSeconds;
+            if (!continuing)
+            {
+                CloseBurst(netId, now);
+                OpenBursts[netId] = (now, startSample);
+                AppendTimeline("说话开始",
+                    $"{nickname}\t{userId}\t{role}\t{channel}\t{netId}\t{trackFileName}\t文件采样号={startSample}");
+            }
+            LastPacket[netId] = now;
+            BurstMeta[netId] = (nickname, userId, role, channel, trackId);
 
-        if (_speakerTimeline != null)
-        {
-            double nowMs = wallSec * 1000.0;
-            _speakerTimeline.OnFrame(
-                netId,
-                playerId,
-                nickname,
-                userId,
-                SafeChannelName(channel),
-                nowMs,
-                startSample,
-                sampleCount,
-                player != null ? () => BuildSpeakerSnapshot(player) : null,
-                trackId);
+            if (_speakerTimeline != null)
+            {
+                double nowMs = wallSec * 1000.0;
+                _speakerTimeline.OnFrame(
+                    netId,
+                    playerId,
+                    nickname,
+                    userId,
+                    SafeChannelName(channel),
+                    nowMs,
+                    startSample,
+                    sampleCount,
+                    player != null ? () => BuildSpeakerSnapshot(player) : null,
+                    trackId);
+            }
         }
     }
 
     public static void OnSpeakerGone(uint netId)
     {
-        double now = Now;
-        CloseBurst(netId, now);
-        LastPacket.Remove(netId);
-        if (_speakerTimeline != null)
+        lock (StateLock)
         {
-            double nowMs = Math.Max(0.0, (now - _roundStartTime) * 1000.0);
-            _speakerTimeline.OnSpeakerGone(netId, nowMs);
+            double now = Now;
+            CloseBurst(netId, now);
+            LastPacket.Remove(netId);
+            if (_speakerTimeline != null)
+            {
+                double nowMs = Math.Max(0.0, (now - _roundStartTime) * 1000.0);
+                _speakerTimeline.OnSpeakerGone(netId, nowMs);
+            }
         }
     }
 
@@ -770,13 +911,18 @@ public static class VoiceRecorder
 
     private static void AppendTimeline(string evt, string detail = "")
     {
-        if (_timeline == null) return;
-        string t = (Now - _roundStartTime).ToString("F3", CultureInfo.InvariantCulture);
-        _timeline.Append(t).Append('\t').Append(DateTime.Now.ToString("HH:mm:ss.fff")).Append('\t')
-                 .Append(VoiceLogSanitizer.SanitizeLine(evt));
+        AppendTimelineTo(_timeline, _roundStartTime, evt, detail);
+    }
+
+    private static void AppendTimelineTo(StringBuilder? timeline, double roundStartTime, string evt, string detail = "")
+    {
+        if (timeline == null) return;
+        string t = (Now - roundStartTime).ToString("F3", CultureInfo.InvariantCulture);
+        timeline.Append(t).Append('\t').Append(DateTime.Now.ToString("HH:mm:ss.fff")).Append('\t')
+                .Append(VoiceLogSanitizer.SanitizeLine(evt));
         if (detail.Length > 0)
-            _timeline.Append('\t').Append(VoiceLogSanitizer.SanitizeLine(detail, preserveTab: true));
-        _timeline.AppendLine();
+            timeline.Append('\t').Append(VoiceLogSanitizer.SanitizeLine(detail, preserveTab: true));
+        timeline.AppendLine();
     }
 
     private static void CleanupOldRounds(string roundDir, int maxRounds)
