@@ -27,13 +27,34 @@ if [ ! -x "${STEAMCMD_DIR}/steamcmd.sh" ]; then
     | tar xz -C "${STEAMCMD_DIR}"
 fi
 
-"${STEAMCMD_DIR}/steamcmd.sh" \
-  +force_install_dir "${ROOT}" \
-  +login anonymous \
-  +app_update 996560 -beta "${BETA}" validate \
-  +quit
-
 MANAGED="${ROOT}/SCPSL_Data/Managed"
+attempt=1
+max_attempts=4
+while [ "${attempt}" -le "${max_attempts}" ]; do
+  echo "SteamCMD 下载专用服务器：第 ${attempt}/${max_attempts} 次"
+  if "${STEAMCMD_DIR}/steamcmd.sh" \
+    +force_install_dir "${ROOT}" \
+    +login anonymous \
+    +app_update 996560 -beta "${BETA}" validate \
+    +quit; then
+    :
+  else
+    echo "SteamCMD 退出码非零，准备检查 Managed 程序集或重试。" >&2
+  fi
+
+  if [ -f "${MANAGED}/Assembly-CSharp.dll" ] && [ -f "${MANAGED}/LabApi.dll" ] && [ -f "${MANAGED}/Northwood.SCPSL.dll" ]; then
+    break
+  fi
+
+  if [ "${attempt}" -eq "${max_attempts}" ]; then
+    echo "专用服务器 Managed 目录缺少编译所需程序集：${MANAGED}" >&2
+    exit 1
+  fi
+
+  sleep $((attempt * 10))
+  attempt=$((attempt + 1))
+done
+
 if [ ! -f "${MANAGED}/Assembly-CSharp.dll" ] || [ ! -f "${MANAGED}/LabApi.dll" ]; then
   echo "专用服务器 Managed 目录缺少 Assembly-CSharp.dll 或 LabApi.dll：${MANAGED}" >&2
   exit 1
