@@ -26,7 +26,29 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if git fetch --no-tags --depth 1 origin "refs/pull/${PR_NUMBER}/merge"; then
+              git checkout -q --detach FETCH_HEAD
+            else
+              echo "PR merge 引用不可用，改用 refs/pull/${PR_NUMBER}/head"
+              git fetch --no-tags --depth 1 origin "refs/pull/${PR_NUMBER}/head"
+              git checkout -q --detach FETCH_HEAD
+            fi
+          else
+            git fetch --no-tags --depth 1 origin "${REF}"
+            git checkout -q --detach FETCH_HEAD
+          fi
+          git rev-parse HEAD
+          git status --short
 
       - name: Setup .NET 8 SDK
         uses: actions/setup-dotnet@v4
