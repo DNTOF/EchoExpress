@@ -177,8 +177,8 @@ public sealed class SlDataApiBridgeAdapter : IDisposable
 
             if (registryType == null)
             {
+                // 未安装可选宿主时保持静默独立运行，避免把 SLDataAPI 写成启动前提。
                 SetState(BridgeMode.Standalone, null, null, null);
-                _logger.Info($"[EchoExpress.Bridge] 未检测到 SLDataAPI，'{registration.Id}' 将以独立模式运行（Standalone）。");
                 return BridgeAttachResult.Standalone();
             }
 

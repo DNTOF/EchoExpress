@@ -13,6 +13,7 @@ using Xunit;
 
 namespace EchoExpress.Tests;
 
+[Collection("VoiceLogSerial")]
 public sealed class EchoExpressApiTests : IDisposable
 {
     private readonly string _tempDir;

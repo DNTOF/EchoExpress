@@ -83,12 +83,22 @@ public sealed class Plugin : LabApi.Loader.Features.Plugins.Plugin<VoiceConfig>
 
         if (cfg.SlDataApiBridgeEnabled)
         {
-            var bridgeRuntime = new LiveVoiceBridgeRuntime(this, _catalog, _usageService, _apiHost);
-            _bridge = new EchoExpressSlDataApiBridge(bridgeRuntime, Version.ToString(3));
-            _bridge.Attach();
+            try
+            {
+                var bridgeRuntime = new LiveVoiceBridgeRuntime(this, _catalog, _usageService, _apiHost);
+                _bridge = new EchoExpressSlDataApiBridge(bridgeRuntime, Version.ToString(3));
+                _bridge.Attach();
+            }
+            catch (Exception ex)
+            {
+                // 可选桥接失败不得阻断独立语音/录音/API 主路径。
+                VoiceLog.Warn($"[EchoExpress] 可选桥接初始化失败，继续以独立模式运行: {ex.Message}");
+                SafeExecute(() => _bridge?.Dispose());
+                _bridge = null;
+            }
         }
 
-        VoiceLog.Info($"[EchoExpress] 插件已启用（voice={cfg.VoiceEnabled}, record={cfg.VoiceRecordEnabled}, bridge={_bridge?.Mode.ToString() ?? "Disabled"}）");
+        VoiceLog.Info($"[EchoExpress] 插件已启用（voice={cfg.VoiceEnabled}, record={cfg.VoiceRecordEnabled}, bridge={_bridge?.Mode.ToString() ?? "Standalone"}）");
     }
 
     public override void Disable()

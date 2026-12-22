@@ -272,7 +272,8 @@ public sealed class SlDataApiBridgeAdapterTests : IDisposable
         Assert.Equal(BridgeMode.Standalone, r2.Mode);
         Assert.False(r2.IsAttached);
         Assert.Empty(logger.Errors);
-        Assert.NotEmpty(logger.Infos);
+        Assert.Empty(logger.Warns);
+        Assert.DoesNotContain(logger.Infos, msg => msg.IndexOf("SLDataAPI", StringComparison.OrdinalIgnoreCase) >= 0);
     }
 
     [Fact]

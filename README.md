@@ -1,29 +1,38 @@
 # EchoExpress
 
-面向 **SCP: Secret Laboratory (LabAPI)** 的独立实时语音转发、按玩家分轨录音、说话人时间轴与服务端按需混音插件。
+面向 **SCP: Secret Laboratory 15.0 / LabAPI 2.0.0** 的独立实时语音转发、按玩家分轨录音、说话人时间轴与服务端按需混音插件。
+
+EchoExpress 是可单独安装、单独配置、单独对外提供 HTTP/WebSocket 与公开 C# API 的 LabAPI 插件。它不依赖 SLDataAPI，也不把 SLDataAPI 当作启动前提。
 
 - 项目地址：<https://github.com/DNTOF/EchoExpress>
 - 作者：DNTOF（DNT_OF）
 - 开源协议：[Apache-2.0](LICENSE)
+- 目标运行时：SCP:SL 15.0 专用服务器（内置 LabAPI 2.0.0）
 
 ## 核心特性
 
-- **完全独立运行（单 DLL）**：零强依赖外部业务插件，开箱即用。
-- **实时语音流转发**：内置独立 HTTP/WebSocket 服务（48kHz / float32 / 单声道），默认启用访问令牌鉴权（`access_token` / `access_tokens`），也支持显式开启匿名模式；兼容 SCP:SL 14.x 与 SCP:SL 15.0（自动适配 SCP:SL 15.0 语音频道优先级映射与座机电话状态探测）。
+- **独立运行（单 DLL）**：只需 LabAPI 与游戏自带依赖即可启用语音流、录音、目录查询与混音。
+- **实时语音流转发**：内置独立 HTTP/WebSocket 服务（48kHz / float32 / 单声道）。默认启用访问令牌鉴权（`access_token` / `access_tokens`），也可显式开启匿名模式。自动适配 SCP:SL 15.0 语音频道优先级映射与座机电话状态探测。
 - **按玩家分轨录音与说话人时间轴**：按回合录制每个说话人的独立 WAV 音轨，生成 `speakers.json` 时间轴索引并原子打包归档。
 - **服务端确定性按需混音**：支持按玩家 / 音轨筛选并在服务端流式混音输出，内置软限幅防削波与目录配额监控。
-- **面向第三方插件的公开 C# API 与事件**：直接引用 `EchoExpress.dll` 即可查询语音状态、读取录音目录与混音流，或订阅实时语音帧与回合录音事件。
-- **可选 SLDataAPI 反射桥接**：若同进程安装了 SLDataAPI 且开启 `sl_data_api_bridge_enabled`，会自动通过内置反射适配器注册只读与控制端点；未安装 SLDataAPI 时自动以纯独立模式运行。
+- **公开 C# API 与事件**：第三方 LabAPI 插件直接引用 `EchoExpress.dll` 即可查询语音状态、读取录音目录与混音流，或订阅实时语音帧与回合录音事件。
+- **可选 SLDataAPI 反射桥接**：仅当同进程已加载 SLDataAPI 且开启 `sl_data_api_bridge_enabled` 时才会挂载；未安装时静默保持独立模式。
 
-## 安装与部署
+## 独立安装与部署
 
-1. 将编译产出的 `EchoExpress.dll` 放入 LabAPI 插件目录（常见做法为放入 `LabAPI/plugins/global/`，或按服部署到对应端口的插件目录）。
-2. 若服务器运行环境尚未提供 `Newtonsoft.Json.dll`，请按 LabAPI 常规做法一并提供该依赖。
-3. 启动服务器生成默认 YAML 配置文件。默认配置处于 `allow_anonymous: false` 的安全闭环状态，请先配置 `access_token`（或 `access_tokens`），再按需调整监听地址/端口、录音开关与配额阈值。
+1. 确认专用服务器为 SCP:SL 15.0，且 `SCPSL_Data/Managed/LabApi.dll` 可用（LabAPI 2.0.0 随专用服务器提供）。
+2. 将 `EchoExpress.dll` 放入 LabAPI 插件目录（常见做法为 `LabAPI/plugins/global/`，或按服部署到对应端口的插件目录）。
+3. 若服务器运行环境尚未提供 `Newtonsoft.Json.dll`，请按 LabAPI 常规做法一并提供该依赖。
+4. 启动服务器生成默认 YAML 配置。默认 `allow_anonymous: false`，请先配置 `access_token`（或 `access_tokens`），再按需调整监听地址/端口、录音开关与配额阈值。
+5. 使用 `Authorization: Bearer <token>` 或 `X-DNTOF-Voice-Key: <token>` 访问 `GET /status` 与 `GET /ws`。
+
+独立部署**不需要**安装 SLDataAPI，也**不需要**配置任何 SLDataAPI 专用密钥或端点。
+
+从 GitHub Actions 下载制品时，校验 `SHA256SUMS.txt` 后再部署 `EchoExpress.dll`。
 
 ## 配置说明
 
-配置文件采用 YAML `snake_case` 键名（对应 `EchoExpress/VoiceConfig.cs` 中的配置属性）：
+配置文件采用 YAML `snake_case` 键名（对应 `EchoExpress/VoiceConfig.cs` 中的配置属性）。下列键全部服务于独立运行；桥接相关键见后文可选章节。
 
 | 配置键（YAML） | 默认值 | 说明 |
 | --- | --- | --- |
@@ -33,7 +42,7 @@
 | `voice_enabled` | `true` | 是否启用游戏内实时语音流管线并启动独立 HTTP/WebSocket 服务 |
 | `bind_address` | `0.0.0.0` | 语音服务监听绑定地址，支持 `0.0.0.0`、`*`、`127.0.0.1` 或指定网卡 IP（无效值回退至 `0.0.0.0`） |
 | `voice_port` | `8082` | 语音服务监听端口（有效范围 `1..65535`，非法值回退至 `8082`） |
-| `allow_anonymous` | `false` | 是否允许匿名访问语音流与状态接口；默认 `false`（安全闭环，需配置令牌后方可连接） |
+| `allow_anonymous` | `false` | 是否允许匿名访问语音流与状态接口；默认 `false`（需配置令牌后方可连接） |
 | `access_token` | `""` | 独立运行模式下的单个访问令牌（非匿名模式下生效） |
 | `access_tokens` | `[]` | 可选的多访问令牌列表，任一非空项匹配即放行（便于多端分发或令牌轮换） |
 | `max_clients` | `8` | 最大已鉴权并发 WebSocket 监听客户端数（有效范围 `1..64`，超出上限返回 `503`） |
@@ -43,12 +52,10 @@
 | `voice_record_warn_total_bytes` | `2147483648` | 录音目录总大小告警配额阈值（单位：字节，默认 `2 GiB`）；设为 `0` 或负数表示关闭告警 |
 | `recording_chunk_bytes` | `4194304` | 录音分块读取单块上限（单位：字节，默认 `4 MiB`，有效范围 `65536`..`16777216`，即 `64 KiB`..`16 MiB`） |
 | `notify_players_on_record` | `true` | 开启录音时，是否在每局开局向在线玩家发送录音隐私告知 Hint |
-| `sl_data_api_bridge_enabled` | `true` | 是否允许在同进程存在 SLDataAPI 时自动挂载反射桥接端点；未安装 SLDataAPI 时静默以独立模式运行 |
-| `allow_bridge_recording_toggle` | `true` | 是否允许 SLDataAPI 桥接动作路由 `recording_toggle` 修改本插件录音开关（设为 `false` 时修改请求返回 `403`） |
 
 ## 独立 HTTP / WebSocket 服务
 
-当 `voice_enabled: true` 时，插件在 `bind_address:voice_port`（默认 `0.0.0.0:8082`）启动内置 HTTP/WebSocket 服务。
+当 `voice_enabled: true` 时，插件在 `bind_address:voice_port`（默认 `0.0.0.0:8082`）启动内置 HTTP/WebSocket 服务。该服务由 EchoExpress 自己监听，不经过 SLDataAPI。
 
 服务**仅提供以下两个对外路由**，其余所有路径统一返回 `404 Not Found` JSON（`code: "not_found"`）：
 
@@ -98,10 +105,10 @@
 所有请求（`GET /ws` 与 `GET /status`）在进入路由分发前均先执行鉴权校验：
 
 - **默认安全闭环**：`allow_anonymous` 默认为 `false`。在该模式下，若 `access_token` 与 `access_tokens` 均未配置有效非空值，所有请求均会被拒绝并返回 `401 Unauthorized`（`code: "token_not_configured"`）。
-- **令牌传递方式与提取优先级**（服务端按以下顺序取第一个非空值）：
+- **独立运行推荐的令牌传递方式**（服务端按以下顺序取第一个非空值）：
   1. `Authorization: Bearer <token>`
   2. `X-DNTOF-Voice-Key: <token>`
-  3. `X-SLDataAPI-Key: <token>`
+- **可选兼容头**：`X-SLDataAPI-Key: <token>`。仅用于与同进程其它工具共用既有请求头，独立部署不必使用。
 - **校验机制**：服务端合并 `access_token` 与 `access_tokens` 中的所有非空令牌（去除首尾空白），任一匹配即放行；比较过程采用常数时间比对以防止时序侧信道。
 - **失败响应**：统一返回 `401 Unauthorized` 与 JSON 错误体，例如：
 
@@ -119,7 +126,7 @@ curl -H "Authorization: Bearer <your-token>" http://127.0.0.1:8082/status
 
 ## 公开 C# API 与事件（第三方 LabAPI 插件集成）
 
-其他 LabAPI 插件只需在编译期引用 `EchoExpress.dll`（`<Private>false</Private>`），即可通过 `EchoExpress.Api.EchoExpressApi` 访问运行时快照、录音目录或订阅事件：
+其他 LabAPI 插件只需在编译期引用 `EchoExpress.dll`（`<Private>false</Private>`），即可通过 `EchoExpress.Api.EchoExpressApi` 访问运行时快照、录音目录或订阅事件。该 API 在独立模式下完整可用，不要求安装 SLDataAPI。
 
 ```csharp
 using EchoExpress.Api;
@@ -172,30 +179,46 @@ EchoExpressApi.RecordingStateChanged += ev =>
 | `SpeakerActivityChanged` | 玩家开始说话 / 停止说话状态变更事件 |
 | `RecordingRoundStarted` / `RecordingRoundFinalized` / `RecordingStateChanged` | 回合录音生命周期与开关切换事件 |
 
-## 可选 SLDataAPI 桥接
+独立模式下，`EchoExpressStatusSnapshot.BridgeMode` 为 `Standalone`。
 
-EchoExpress 不依附于 SLDataAPI。当服务器同时加载 SLDataAPI 且 `sl_data_api_bridge_enabled: true` 时，内置反射桥接会自动以插件 ID `echoexpress` 注册以下能力与端点：
+## 可选：SLDataAPI 桥接
+
+本节仅在服务器**已经**安装 SLDataAPI 时有意义。EchoExpress 的语音、录音、混音、HTTP/WebSocket 与公开 C# API 都不依赖本节内容。
+
+当同进程加载了 SLDataAPI 且 `sl_data_api_bridge_enabled: true` 时，内置反射桥接会自动以插件 ID `echoexpress` 注册以下能力与端点：
+
+| 配置键（YAML） | 默认值 | 说明 |
+| --- | --- | --- |
+| `sl_data_api_bridge_enabled` | `true` | 是否允许在同进程存在 SLDataAPI 时自动挂载反射桥接端点；未安装 SLDataAPI 时保持独立模式 |
+| `allow_bridge_recording_toggle` | `true` | 是否允许 SLDataAPI 桥接动作路由 `recording_toggle` 修改本插件录音开关（设为 `false` 时修改请求返回 `403`） |
 
 - 注册能力：`voice.stream`、`voice.recording`、`voice.catalog`、`voice.usage`
 - 状态回调与只读查询路由：`status`、`catalog`、`usage`
-- 动作控制路由：`usage_refresh`、`recording_toggle`（受 `allow_bridge_recording_toggle` 控制；设为 `false` 时修改请求返回 `403`）
+- 动作控制路由：`usage_refresh`、`recording_toggle`（受 `allow_bridge_recording_toggle` 控制）
 
-若未安装 SLDataAPI 或关闭 `sl_data_api_bridge_enabled`，桥接层自动以 `BridgeMode.Standalone` 独立运行，不产生任何异常或额外依赖。
+桥接通过运行时反射探测 `SLDataAPI.Integrations.PluginEndpointRegistry`，编译期不引用 `SLDataAPI.dll`。若未安装 SLDataAPI、关闭 `sl_data_api_bridge_enabled`，或桥接初始化失败，插件继续以独立模式运行，语音主路径不受影响。
 
 ## 从源码构建与测试
 
-构建时通过 MSBuild 属性指向本地 SCP:SL 专用服务器 `Managed` 目录与 LabAPI 依赖目录（严禁将游戏程序集提交至仓库）：
+构建时通过 MSBuild 属性指向本地 SCP:SL 15.0 专用服务器 `Managed` 目录（严禁将游戏程序集提交至仓库）：
 
 ```bash
 dotnet build EchoExpress/EchoExpress.csproj -c Release \
-  -p:SCPSL_DIR="/path/to/SCPSL_Data/Managed" \
-  -p:LABAPI_DIR="/path/to/LabAPI"
+  -p:SCPSL_DIR="/path/to/SCPSL_Data/Managed"
 
 dotnet test tests/EchoExpress.Tests/EchoExpress.Tests.csproj -c Release
 ```
 
-若 `SCPSL_DIR` 下存在 `Northwood.SCPSL.dll`，构建脚本会自动定义 `SCPSL15` 编译常量以启用 SCP:SL 15.0 适配逻辑。
+若 `SCPSL_DIR` 下存在 `Northwood.SCPSL.dll`，构建脚本会自动定义 `SCPSL15` 编译常量以启用 SCP:SL 15.0 / LabAPI 2.0.0 适配逻辑。
+
+仓库 CI（`.github/workflows/ci.yml`）会：
+
+1. 确认未跟踪任何 Managed / 游戏 DLL；
+2. 运行 `dotnet test`；
+3. 通过 SteamCMD 下载 SCP:SL 专用服务器 `public-beta`，仅把 `Managed` 程序集用作编译引用；
+4. 以 Release 构建 `EchoExpress.csproj`；
+5. 上传独立发布制品 `EchoExpress.dll` 与 `SHA256SUMS.txt`。
 
 ## 开源协议
 
-本项目基于 [Apache License 2.0](LICENSE) 开源。Copyright (C) 2026 DNT_OF (DNTOF).
+本项目基于 [Apache License 2.0](LICENSE) 开源。Copyright (C) 2026 DNT_OF (DNTOF)。

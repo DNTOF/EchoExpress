@@ -4,3 +4,13 @@ obj/
 *.user
 *.suo
 *.log
+
+# 构建产物与游戏/LabAPI 编译引用：严禁入库
+*.dll
+*.pdb
+*.mdb
+Managed/
+SCPSL_Data/
+steamcmd/
+labapi/
+scpsl-server/
