@@ -33,7 +33,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          git init -q
+          git init -q --object-format=sha256
           git remote add origin "https://github.com/${REPOSITORY}.git"
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             if git fetch --no-tags --depth 1 origin "refs/pull/${PR_NUMBER}/merge"; then
